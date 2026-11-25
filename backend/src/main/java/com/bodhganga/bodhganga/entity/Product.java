@@ -144,6 +144,13 @@ public class Product {
     public boolean isPublished() {
         return this.isPublished || this.published;
     }
+    public boolean hasSyncedPublishedFlags() {
+        return this.isPublished && this.published;
+    }
+    @com.fasterxml.jackson.annotation.JsonGetter("isPublished")
+    public boolean getIsPublishedJson() {
+        return isPublished();
+    }
     public void setPublished(boolean published) {
         this.isPublished = published;
         this.published = published;

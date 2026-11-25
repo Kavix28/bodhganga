@@ -67,11 +67,13 @@ public class AdminResourceController {
             @RequestParam(value = "category", required = false) String category,
             @RequestParam(value = "title", required = false) String title,
             @RequestParam(value = "description", required = false) String description,
-            @RequestParam(value = "publish", defaultValue = "true") boolean publish) {
+            @RequestParam(value = "publish", required = false) Boolean publish,
+            @RequestParam(value = "publishNow", required = false) Boolean publishNow) {
         Map<String, Object> response = new HashMap<>();
         try {
+            boolean effectivePublish = publishNow != null ? publishNow : (publish != null ? publish : true);
             ResourceUploadResult result = adminResourceService.uploadResource(
-                    file, stateSlug, districtSlug, resourceScope, isFree, category, title, description, publish);
+                    file, stateSlug, districtSlug, resourceScope, isFree, category, title, description, effectivePublish);
 
             Product p = result.getProduct();
             Map<String, Object> data = new HashMap<>();
@@ -156,11 +158,20 @@ public class AdminResourceController {
             @RequestBody Map<String, Boolean> body) {
         Map<String, Object> response = new HashMap<>();
         try {
-            boolean publish = body != null && Boolean.TRUE.equals(body.get("publish"));
+            boolean publish = false;
+            if (body != null) {
+                if (body.containsKey("publish")) {
+                    publish = Boolean.TRUE.equals(body.get("publish"));
+                } else if (body.containsKey("isPublished")) {
+                    publish = Boolean.TRUE.equals(body.get("isPublished"));
+                } else if (body.containsKey("publishNow")) {
+                    publish = Boolean.TRUE.equals(body.get("publishNow"));
+                }
+            }
             Product updated = adminResourceService.updatePublicationStatus(id, publish);
             response.put("success", true);
             response.put("message", "Publication status updated successfully.");
-            response.put("data", Map.of("id", updated.getId(), "published", updated.isPublished()));
+            response.put("data", Map.of("id", updated.getId(), "published", updated.isPublished(), "isPublished", updated.isPublished()));
             return ResponseEntity.ok(response);
         } catch (IllegalArgumentException e) {
             response.put("success", false);

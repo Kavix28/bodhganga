@@ -1,5 +1,6 @@
 package com.bodhganga.bodhganga.services;
 
+import com.bodhganga.bodhganga.controllers.StateController;
 import com.bodhganga.bodhganga.entity.IngestionStatus;
 import com.bodhganga.bodhganga.entity.Product;
 import com.bodhganga.bodhganga.entity.State;
@@ -18,7 +19,9 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Collectors;
 
@@ -197,24 +200,28 @@ public class AdminResourceService {
         String finalContentArea = isStateScope ? "STATE_CONTENT" : (isFree ? "FREE_DISTRICT_CONTENT" : "PAID_DISTRICT_RESOURCES");
         String finalResourceScope = isStateScope ? Product.SCOPE_STATE : Product.SCOPE_DISTRICT;
 
-        List<Product> hashMatches = productRepo.findAllByContentHash(contentHash);
-        if (hashMatches == null) {
-            hashMatches = new ArrayList<>();
-        } else {
-            hashMatches = new ArrayList<>(hashMatches);
-        }
-
-        Product byChecksum = productRepo.findByChecksum(contentHash);
-        if (byChecksum != null) {
-            boolean alreadyInList = hashMatches.stream().anyMatch(p -> p != null && p.getId() != null && p.getId().equals(byChecksum.getId()));
-            if (!alreadyInList) {
-                hashMatches.add(byChecksum);
+        Map<String, Product> hashMatchesById = new LinkedHashMap<>();
+        List<Product> byContentHash = productRepo.findAllByContentHash(contentHash);
+        if (byContentHash != null) {
+            for (Product p : byContentHash) {
+                if (p != null) {
+                    hashMatchesById.put(p.getId() != null ? p.getId() : ("obj-" + System.identityHashCode(p)), p);
+                }
             }
         }
+        List<Product> byChecksumList = productRepo.findAllByChecksum(contentHash);
+        if (byChecksumList != null) {
+            for (Product p : byChecksumList) {
+                if (p != null) {
+                    hashMatchesById.putIfAbsent(p.getId() != null ? p.getId() : ("obj-" + System.identityHashCode(p)), p);
+                }
+            }
+        }
+        List<Product> hashMatches = new ArrayList<>(hashMatchesById.values());
 
         // Filter hash matches belonging to the current target state
         List<Product> stateMatches = hashMatches.stream()
-                .filter(p -> p != null && cleanStateSlug.equalsIgnoreCase(Product.generateSlug(p.getStateSlug())))
+                .filter(p -> p != null && cleanStateSlug.equalsIgnoreCase(resolveEffectiveStateSlug(p)))
                 .collect(Collectors.toList());
 
         // Step A: Check for EXACT DUPLICATE (Active document matching this exact logical destination)
@@ -236,6 +243,18 @@ public class AdminResourceService {
 
         if (exactDuplicate != null) {
             boolean needsUpdate = false;
+            if (!canonicalState.getName().equals(exactDuplicate.getState())) {
+                exactDuplicate.setState(canonicalState.getName());
+                needsUpdate = true;
+            }
+            if (!cleanStateSlug.equalsIgnoreCase(exactDuplicate.getStateSlug())) {
+                exactDuplicate.setStateSlug(cleanStateSlug);
+                needsUpdate = true;
+            }
+            if (exactDuplicate.getStateName() != null && !canonicalState.getName().equals(exactDuplicate.getStateName())) {
+                exactDuplicate.setStateName(canonicalState.getName());
+                needsUpdate = true;
+            }
             if (isStateScope) {
                 if (!"general".equalsIgnoreCase(exactDuplicate.getDistrictSlug())) {
                     exactDuplicate.setDistrictSlug("general");
@@ -274,8 +293,29 @@ public class AdminResourceService {
                     exactDuplicate.setDistrict(canonicalDistrictName);
                     needsUpdate = true;
                 }
+                if (canonicalDistrictName != null && exactDuplicate.getDistrictName() != null
+                        && !canonicalDistrictName.equalsIgnoreCase(exactDuplicate.getDistrictName())) {
+                    exactDuplicate.setDistrictName(canonicalDistrictName);
+                    needsUpdate = true;
+                }
                 if (!Product.SCOPE_DISTRICT.equalsIgnoreCase(exactDuplicate.getResourceScope())) {
                     exactDuplicate.setResourceScope(Product.SCOPE_DISTRICT);
+                    needsUpdate = true;
+                }
+                if (!finalContentArea.equalsIgnoreCase(exactDuplicate.getContentArea())) {
+                    exactDuplicate.setContentArea(finalContentArea);
+                    needsUpdate = true;
+                }
+                if (!finalCategory.equals(exactDuplicate.getCategory())) {
+                    exactDuplicate.setCategory(finalCategory);
+                    needsUpdate = true;
+                }
+                if (!finalCategorySlug.equals(exactDuplicate.getCategorySlug())) {
+                    exactDuplicate.setCategorySlug(finalCategorySlug);
+                    needsUpdate = true;
+                }
+                if (!finalSectionSlug.equals(exactDuplicate.getSectionSlug())) {
+                    exactDuplicate.setSectionSlug(finalSectionSlug);
                     needsUpdate = true;
                 }
             }
@@ -287,9 +327,20 @@ public class AdminResourceService {
                 exactDuplicate.setIsDeleted(false);
                 needsUpdate = true;
             }
-            if (!Boolean.TRUE.equals(exactDuplicate.isPublished())) {
+            if (!Boolean.TRUE.equals(exactDuplicate.getIsLatestVersion())) {
+                exactDuplicate.setIsLatestVersion(true);
+                needsUpdate = true;
+            }
+            if (exactDuplicate.getContentHash() == null || exactDuplicate.getContentHash().isBlank()) {
+                exactDuplicate.setContentHash(contentHash);
+                needsUpdate = true;
+            }
+            if (publish && !exactDuplicate.hasSyncedPublishedFlags()) {
                 exactDuplicate.setPublished(true);
                 exactDuplicate.setPublishedField(true);
+                needsUpdate = true;
+            }
+            if (ensureCanonicalS3Key(exactDuplicate, cleanStateSlug, cleanDistrictSlug, isFree, originalFilename, ext, mimeType, fileBytes)) {
                 needsUpdate = true;
             }
             if (needsUpdate) {
@@ -315,29 +366,43 @@ public class AdminResourceService {
         for (Product candidate : stateMatches) {
             if (isStateScope) {
                 // Must be at the general/state scope of this state
-                String distSlug = Product.generateSlug(candidate.getDistrictSlug());
+                String distSlug = resolveEffectiveDistrictSlug(candidate);
                 boolean isGeneralScope = "general".equalsIgnoreCase(distSlug) || distSlug == null || distSlug.isBlank() || "state".equalsIgnoreCase(distSlug);
                 boolean isExplicitDistrict = candidate.getResourceScope() != null && Product.SCOPE_DISTRICT.equalsIgnoreCase(candidate.getResourceScope())
                         && !isGeneralScope;
 
                 // District-scoped resources must NEVER be mutated or stolen by state-level uploads
                 if (!isExplicitDistrict && isGeneralScope) {
-                    boolean isArchivedOrUnpub = candidate.isArchived() || !candidate.isPublished() || Boolean.TRUE.equals(candidate.getIsDeleted());
+                    boolean isArchivedOrUnpub = candidate.isArchived() || !candidate.hasSyncedPublishedFlags() || Boolean.TRUE.equals(candidate.getIsDeleted());
                     boolean hasLegacyScope = candidate.getRawResourceScope() == null || !Product.SCOPE_STATE.equalsIgnoreCase(candidate.getRawResourceScope());
                     boolean hasLegacyCategory = !Product.isStrictCanonicalCategory(candidate.getCategory()) || !Product.isStrictCanonicalSlug(candidate.getCategorySlug());
                     boolean isSameCategoryLegacyName = finalCategory.equalsIgnoreCase(Product.resolveCanonicalCategory(candidate.getCategory()))
                             && (!finalCategory.equalsIgnoreCase(candidate.getCategory()) || !finalCategorySlug.equalsIgnoreCase(candidate.getCategorySlug()));
+                    boolean hasLegacyKey = candidate.getS3Key() == null || !candidate.getS3Key().startsWith("states/");
 
-                    if (isArchivedOrUnpub || hasLegacyScope || hasLegacyCategory || isSameCategoryLegacyName) {
+                    if (isArchivedOrUnpub || hasLegacyScope || hasLegacyCategory || isSameCategoryLegacyName || hasLegacyKey) {
                         documentToHeal = candidate;
                         break;
                     }
                 }
             } else {
-                // District scope: must be for this specific district and access tier, but archived/unpublished
-                String distSlug = Product.generateSlug(candidate.getDistrictSlug());
-                if (cleanDistrictSlug.equalsIgnoreCase(distSlug) && candidate.isFree() == isFree) {
-                    if (candidate.isArchived() || !candidate.isPublished() || Boolean.TRUE.equals(candidate.getIsDeleted())) {
+                // District scope: match this specific district & access tier when archived/unpublished OR missing/legacy metadata
+                String distSlug = resolveEffectiveDistrictSlug(candidate);
+                String canonicalTargetDist = StateController.canonicalDistrictSlug(cleanDistrictSlug);
+                boolean notExplicitStateScope = !candidate.isStateScope()
+                        && !Product.SCOPE_STATE.equalsIgnoreCase(candidate.getRawResourceScope());
+                if (notExplicitStateScope && canonicalTargetDist.equalsIgnoreCase(distSlug) && candidate.isFree() == isFree) {
+                    boolean isArchivedOrUnpub = candidate.isArchived()
+                            || !candidate.hasSyncedPublishedFlags()
+                            || Boolean.TRUE.equals(candidate.getIsDeleted());
+                    boolean hasLegacyMetadata = candidate.getRawResourceScope() == null
+                            || !Product.SCOPE_DISTRICT.equalsIgnoreCase(candidate.getRawResourceScope())
+                            || !finalCategory.equals(candidate.getCategory())
+                            || !finalCategorySlug.equals(candidate.getCategorySlug())
+                            || !finalContentArea.equalsIgnoreCase(candidate.getContentArea())
+                            || candidate.getS3Key() == null
+                            || !candidate.getS3Key().startsWith("states/" + cleanStateSlug + "/" + cleanDistrictSlug + "/");
+                    if (isArchivedOrUnpub || hasLegacyMetadata) {
                         documentToHeal = candidate;
                         break;
                     }
@@ -352,7 +417,9 @@ public class AdminResourceService {
 
             String healMessage = existing.isArchived()
                     ? "Archived resource reactivated and cataloged successfully."
-                    : "Existing resource reclassified into the selected state category.";
+                    : (isStateScope
+                        ? "Existing resource reclassified into the selected state category."
+                        : "Existing resource reclassified and updated successfully.");
 
             log.info("ADMIN_RESOURCE_HEAL: Healing/reactivating resource ID={} from '{}' to '{}'",
                     existing.getId(), prevLocation, newLocation);
@@ -360,8 +427,14 @@ public class AdminResourceService {
             existing.setResourceScope(finalResourceScope);
             existing.setDistrictSlug(cleanDistrictSlug);
             existing.setDistrict(canonicalDistrictName);
+            if (existing.getDistrictName() != null) {
+                existing.setDistrictName(canonicalDistrictName);
+            }
             existing.setState(canonicalState.getName());
             existing.setStateSlug(cleanStateSlug);
+            if (existing.getStateName() != null) {
+                existing.setStateName(canonicalState.getName());
+            }
             existing.setContentArea(finalContentArea);
             existing.setCategory(finalCategory);
             existing.setCategorySlug(finalCategorySlug);
@@ -369,8 +442,10 @@ public class AdminResourceService {
             existing.setFree(isFree);
             existing.setPrice(price);
             existing.setPublished(publish);
+            existing.setPublishedField(publish);
             existing.setArchived(false);
             existing.setIsDeleted(false);
+            existing.setIsLatestVersion(true);
             existing.setUpdatedAt(new Date());
 
             if (effectiveTitle != null && !effectiveTitle.isBlank()) {
@@ -402,29 +477,7 @@ public class AdminResourceService {
                 existing.setIngestionStatus(IngestionStatus.COMPLETED);
             }
 
-            String targetS3Key = existing.getS3Key();
-            if (targetS3Key == null || targetS3Key.isBlank()) {
-                String sanitizedFilename = sanitizeFilename(originalFilename);
-                String tier = isFree ? "free" : "paid";
-                targetS3Key = "states/" + cleanStateSlug + "/" + cleanDistrictSlug + "/" + tier + "/" + sanitizedFilename;
-                try {
-                    if (s3Service.objectExists(targetS3Key) || productRepo.existsByS3Key(targetS3Key)) {
-                        String nameWithoutExt = Product.stripExtension(sanitizedFilename);
-                        targetS3Key = "states/" + cleanStateSlug + "/" + cleanDistrictSlug + "/" + tier + "/" + nameWithoutExt + "_"
-                                + System.currentTimeMillis() + "." + ext;
-                    }
-                    try (InputStream inputStream = new ByteArrayInputStream(fileBytes)) {
-                        s3Service.uploadFileWithKey(inputStream, fileBytes.length, targetS3Key, mimeType);
-                    }
-                } catch (Exception e) {
-                    log.warn("S3 upload for missing key on healed resource encountered warning: {}", e.getMessage());
-                }
-                existing.setS3Key(targetS3Key);
-                existing.setStorageKey(targetS3Key);
-                existing.setS3Url(targetS3Key);
-            } else if (existing.getS3Url() == null || existing.getS3Url().isBlank() || existing.getS3Url().contains("amazonaws.com/")) {
-                existing.setS3Url(targetS3Key);
-            }
+            ensureCanonicalS3Key(existing, cleanStateSlug, cleanDistrictSlug, isFree, originalFilename, ext, mimeType, fileBytes);
 
             existing = productRepo.save(existing);
             return new ResourceUploadResult(existing, false, true, healMessage, prevLocation, newLocation, null);
@@ -530,8 +583,8 @@ public class AdminResourceService {
         String cleanStateSlug = Product.generateSlug(stateSlug);
         String cleanDistrictSlug = Product.generateSlug(districtSlug);
 
-        List<Product> stateProducts = productRepo.findByStateSlug(cleanStateSlug);
-        if (stateProducts == null || stateProducts.isEmpty()) {
+        List<Product> stateProducts = findStateCandidateProducts(cleanStateSlug);
+        if (stateProducts.isEmpty()) {
             return java.util.Collections.emptyList();
         }
 
@@ -541,20 +594,160 @@ public class AdminResourceService {
         if (isStateLevel) {
             return stateProducts.stream()
                     .filter(p -> p != null
+                            && cleanStateSlug.equalsIgnoreCase(resolveEffectiveStateSlug(p))
                             && p.isStateScope()
                             && !Boolean.TRUE.equals(p.isArchived())
                             && !Boolean.TRUE.equals(p.getIsDeleted()))
                     .collect(Collectors.toList());
         } else {
+            String canonicalTargetDistrict = StateController.canonicalDistrictSlug(cleanDistrictSlug);
             return stateProducts.stream()
                     .filter(p -> p != null
+                            && cleanStateSlug.equalsIgnoreCase(resolveEffectiveStateSlug(p))
                             && !p.isStateScope()
                             && !Product.SCOPE_STATE.equalsIgnoreCase(p.getResourceScope())
-                            && cleanDistrictSlug.equalsIgnoreCase(Product.generateSlug(p.getDistrictSlug()))
+                            && canonicalTargetDistrict.equalsIgnoreCase(resolveEffectiveDistrictSlug(p))
                             && !Boolean.TRUE.equals(p.isArchived())
                             && !Boolean.TRUE.equals(p.getIsDeleted()))
                     .collect(Collectors.toList());
         }
+    }
+
+    private List<Product> findStateCandidateProducts(String cleanStateSlug) {
+        if (cleanStateSlug == null || cleanStateSlug.isBlank()) {
+            return java.util.Collections.emptyList();
+        }
+        Map<String, Product> merged = new LinkedHashMap<>();
+        addCandidateProducts(merged, productRepo.findByStateSlug(cleanStateSlug));
+        addCandidateProducts(merged, productRepo.findByStateSlugIgnoreCase(cleanStateSlug));
+        addCandidateProducts(merged, productRepo.findByS3KeyStartingWith("states/" + cleanStateSlug + "/"));
+        addCandidateProducts(merged, productRepo.findByS3KeyStartingWith(cleanStateSlug + "/"));
+        return new ArrayList<>(merged.values());
+    }
+
+    private void addCandidateProducts(Map<String, Product> target, List<Product> candidates) {
+        if (candidates == null) {
+            return;
+        }
+        for (Product p : candidates) {
+            if (p != null) {
+                String key = p.getId() != null ? p.getId() : ("obj-" + System.identityHashCode(p));
+                target.putIfAbsent(key, p);
+            }
+        }
+    }
+
+    private String resolveEffectiveStateSlug(Product p) {
+        if (p == null) {
+            return "general";
+        }
+        if (p.getStateSlug() != null && !p.getStateSlug().isBlank() && !"general".equalsIgnoreCase(p.getStateSlug())) {
+            return Product.generateSlug(p.getStateSlug());
+        }
+        if (p.getState() != null && !p.getState().isBlank() && !"general".equalsIgnoreCase(p.getState())) {
+            return Product.generateSlug(p.getState());
+        }
+        if (p.getStateName() != null && !p.getStateName().isBlank() && !"general".equalsIgnoreCase(p.getStateName())) {
+            return Product.generateSlug(p.getStateName());
+        }
+        String key = p.getS3Key() != null && !p.getS3Key().isBlank() ? p.getS3Key() : p.getStorageKey();
+        if (key != null && !key.isBlank()) {
+            String normalized = key.replace('\\', '/').replaceAll("^/+", "");
+            String[] parts = normalized.split("/");
+            if (parts.length >= 3 && "states".equalsIgnoreCase(parts[0])) {
+                return Product.generateSlug(parts[1]);
+            }
+            if (parts.length >= 3
+                    && !"question-bank".equalsIgnoreCase(parts[0])
+                    && !"qb".equalsIgnoreCase(parts[0])
+                    && !"free-resources".equalsIgnoreCase(parts[0])) {
+                return Product.generateSlug(parts[0]);
+            }
+        }
+        return "general";
+    }
+
+    private String resolveEffectiveDistrictSlug(Product p) {
+        if (p == null) {
+            return "general";
+        }
+        if (p.getDistrictSlug() != null && !p.getDistrictSlug().isBlank()
+                && !"general".equalsIgnoreCase(p.getDistrictSlug())) {
+            return StateController.canonicalDistrictSlug(p.getDistrictSlug());
+        }
+        if (p.getDistrict() != null && !p.getDistrict().isBlank()
+                && !"general".equalsIgnoreCase(p.getDistrict())) {
+            return StateController.canonicalDistrictSlug(p.getDistrict());
+        }
+        if (p.getDistrictName() != null && !p.getDistrictName().isBlank()
+                && !"general".equalsIgnoreCase(p.getDistrictName())) {
+            return StateController.canonicalDistrictSlug(p.getDistrictName());
+        }
+        String key = p.getS3Key() != null && !p.getS3Key().isBlank() ? p.getS3Key() : p.getStorageKey();
+        if (key != null && !key.isBlank()) {
+            String normalized = key.replace('\\', '/').replaceAll("^/+", "");
+            String[] parts = normalized.split("/");
+            if (parts.length >= 5 && "states".equalsIgnoreCase(parts[0])
+                    && ("free".equalsIgnoreCase(parts[3]) || "paid".equalsIgnoreCase(parts[3]))) {
+                return StateController.canonicalDistrictSlug(parts[2]);
+            }
+            if (parts.length >= 4 && ("free".equalsIgnoreCase(parts[2]) || "paid".equalsIgnoreCase(parts[2]))) {
+                return StateController.canonicalDistrictSlug(parts[1]);
+            }
+        }
+        return "general";
+    }
+
+    private boolean ensureCanonicalS3Key(
+            Product product,
+            String cleanStateSlug,
+            String cleanDistrictSlug,
+            boolean isFree,
+            String originalFilename,
+            String ext,
+            String mimeType,
+            byte[] fileBytes) {
+        boolean updated = false;
+        String tier = isFree ? "free" : "paid";
+        String expectedPrefix = "states/" + cleanStateSlug + "/" + cleanDistrictSlug + "/" + tier + "/";
+        String targetS3Key = product.getS3Key();
+
+        if (targetS3Key == null || targetS3Key.isBlank() || !targetS3Key.startsWith(expectedPrefix)) {
+            String sanitizedFilename = sanitizeFilename(originalFilename);
+            String candidateKey = expectedPrefix + sanitizedFilename;
+            try {
+                boolean existsInS3 = s3Service.objectExists(candidateKey);
+                if (!existsInS3 && productRepo.existsByS3Key(candidateKey)) {
+                    String nameWithoutExt = Product.stripExtension(sanitizedFilename);
+                    candidateKey = expectedPrefix + nameWithoutExt + "_" + System.currentTimeMillis() + "." + ext;
+                    existsInS3 = s3Service.objectExists(candidateKey);
+                }
+                if (!existsInS3) {
+                    try (InputStream inputStream = new ByteArrayInputStream(fileBytes)) {
+                        s3Service.uploadFileWithKey(inputStream, fileBytes.length, candidateKey, mimeType);
+                    }
+                }
+                targetS3Key = candidateKey;
+                product.setS3Key(targetS3Key);
+                updated = true;
+            } catch (Exception e) {
+                log.warn("S3 upload for canonical key on healed resource encountered warning: {}", e.getMessage());
+            }
+        }
+
+        if (targetS3Key != null && !targetS3Key.isBlank()) {
+            if (!targetS3Key.equals(product.getStorageKey())) {
+                product.setStorageKey(targetS3Key);
+                updated = true;
+            }
+            if (product.getS3Url() == null || product.getS3Url().isBlank()
+                    || product.getS3Url().contains("amazonaws.com/")
+                    || !targetS3Key.equals(product.getS3Url())) {
+                product.setS3Url(targetS3Key);
+                updated = true;
+            }
+        }
+        return updated;
     }
 
     public State findCanonicalState(String stateSlug) {
@@ -752,7 +945,10 @@ public class AdminResourceService {
             return false;
         }
 
-        if (existing.isArchived() || Boolean.TRUE.equals(existing.getIsDeleted()) || !Boolean.TRUE.equals(existing.isPublished())) {
+        if (existing.isArchived() || Boolean.TRUE.equals(existing.getIsDeleted()) || !existing.hasSyncedPublishedFlags()) {
+            return false;
+        }
+        if (existing.getS3Key() == null || !existing.getS3Key().startsWith("states/")) {
             return false;
         }
 

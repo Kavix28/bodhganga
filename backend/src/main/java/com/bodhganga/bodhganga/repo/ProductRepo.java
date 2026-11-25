@@ -26,6 +26,7 @@ public interface ProductRepo extends MongoRepository<Product, String> {
         List<Product> findByGoogleDriveFileIdOrderByVersionDesc(String googleDriveFileId);
 
         Product findByChecksum(String checksum);
+        List<Product> findAllByChecksum(String checksum);
         Product findBySourceFileId(String sourceFileId);
 
         Optional<Product> findByS3Key(String s3Key);
@@ -49,6 +50,10 @@ public interface ProductRepo extends MongoRepository<Product, String> {
         List<Product> findByIsPublishedFalseAndImportedFromDriveTrue();
 
         List<Product> findByStateSlug(String stateSlug);
+
+        List<Product> findByStateSlugIgnoreCase(String stateSlug);
+
+        List<Product> findByS3KeyStartingWith(String s3KeyPrefix);
 
         // Aggregate counts for audit reports
         long countByImportedFromDriveTrue();

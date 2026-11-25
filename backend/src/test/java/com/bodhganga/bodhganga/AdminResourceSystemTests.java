@@ -12,6 +12,10 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.data.mongodb.core.MongoTemplate;
+import org.springframework.data.mongodb.core.query.Criteria;
+import org.springframework.data.mongodb.core.query.Query;
+import org.springframework.data.mongodb.core.query.Update;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.security.test.context.support.WithMockUser;
 import org.springframework.test.context.ActiveProfiles;
@@ -44,6 +48,9 @@ public class AdminResourceSystemTests {
 
         @Autowired
         private AdminResourceService adminResourceService;
+
+        @Autowired
+        private MongoTemplate mongoTemplate;
 
         @MockBean
         private S3Service s3Service;
@@ -706,5 +713,251 @@ public class AdminResourceSystemTests {
                                 .andExpect(jsonPath("$.success").value(true))
                                 .andExpect(jsonPath("$.data.category").value("Free"))
                                 .andExpect(jsonPath("$.data.districtSlug").value("akola"));
+        }
+
+        private State seedOdishaBalangir() {
+                State odisha = new State();
+                odisha.setId("odisha");
+                odisha.setName("Odisha");
+                odisha.setCode("OR");
+                odisha.setType("STATE");
+                odisha.setDistricts(Arrays.asList("Angul", "Balangir", "Cuttack", "Puri"));
+                return stateRepo.save(odisha);
+        }
+
+        @Test
+        @WithMockUser(authorities = "ROLE_ADMIN")
+        void testOdishaBalangirReclassificationWithPublishNowPublishesAndCanonicalizes() throws Exception {
+                seedOdishaBalangir();
+
+                byte[] docBytes = "%PDF-1.4\nBalangir District Geography & Notes\n%%EOF".getBytes();
+                String hash = AdminResourceService.calculateSha256(docBytes);
+
+                Product legacyUnpublished = new Product();
+                legacyUnpublished.setTitle("Balangir Legacy Notes");
+                legacyUnpublished.setState("Odisha");
+                legacyUnpublished.setStateSlug("odisha");
+                legacyUnpublished.setDistrict("Balangir");
+                legacyUnpublished.setDistrictSlug("balangir");
+                legacyUnpublished.setCategory("Free Resources");
+                legacyUnpublished.setFree(true);
+                legacyUnpublished.setPrice(0.0);
+                legacyUnpublished.setPublished(false);
+                legacyUnpublished.setArchived(false);
+                legacyUnpublished.setIsDeleted(false);
+                legacyUnpublished.setChecksum(hash);
+                legacyUnpublished.setS3Key("odisha/balangir/free/balangir_notes.pdf");
+                legacyUnpublished.setStorageKey("odisha/balangir/free/balangir_notes.pdf");
+                legacyUnpublished = productRepo.save(legacyUnpublished);
+
+                MockMultipartFile file = new MockMultipartFile("file", "balangir_notes.pdf", "application/pdf", docBytes);
+
+                mockMvc.perform(multipart("/api/admin/resources/upload")
+                                .file(file)
+                                .param("stateSlug", "odisha")
+                                .param("districtSlug", "balangir")
+                                .param("resourceScope", "DISTRICT")
+                                .param("isFree", "true")
+                                .param("category", "Free")
+                                .param("title", "Balangir Notes")
+                                .param("publishNow", "true"))
+                                .andExpect(status().isOk())
+                                .andExpect(jsonPath("$.success").value(true))
+                                .andExpect(jsonPath("$.isDuplicate").value(false))
+                                .andExpect(jsonPath("$.isReclassified").value(true))
+                                .andExpect(jsonPath("$.data.id").value(legacyUnpublished.getId()))
+                                .andExpect(jsonPath("$.data.published").value(true))
+                                .andExpect(jsonPath("$.data.isPublished").value(true))
+                                .andExpect(jsonPath("$.data.archived").value(false))
+                                .andExpect(jsonPath("$.data.state").value("Odisha"))
+                                .andExpect(jsonPath("$.data.stateSlug").value("odisha"))
+                                .andExpect(jsonPath("$.data.district").value("Balangir"))
+                                .andExpect(jsonPath("$.data.districtSlug").value("balangir"))
+                                .andExpect(jsonPath("$.data.resourceScope").value("DISTRICT"))
+                                .andExpect(jsonPath("$.data.s3Key")
+                                                .value(org.hamcrest.Matchers.startsWith("states/odisha/balangir/free/")));
+
+                Product healed = productRepo.findById(legacyUnpublished.getId()).orElseThrow();
+                assertTrue(healed.hasSyncedPublishedFlags());
+                assertFalse(healed.isArchived());
+                assertTrue(healed.getS3Key().startsWith("states/odisha/balangir/free/"));
+
+                mockMvc.perform(get("/api/admin/resources/state/odisha/district/balangir"))
+                                .andExpect(status().isOk())
+                                .andExpect(jsonPath("$.data", org.hamcrest.Matchers.hasSize(1)))
+                                .andExpect(jsonPath("$.data[0].id").value(legacyUnpublished.getId()))
+                                .andExpect(jsonPath("$.data[0].isPublished").value(true));
+
+                mockMvc.perform(get("/api/products/state/odisha/district/balangir"))
+                                .andExpect(status().isOk())
+                                .andExpect(jsonPath("$.data", org.hamcrest.Matchers.hasSize(1)))
+                                .andExpect(jsonPath("$.data[0].id").value(legacyUnpublished.getId()));
+        }
+
+        @Test
+        @WithMockUser(authorities = "ROLE_ADMIN")
+        void testDesyncedIsPublishedFalseHealedOnReupload() throws Exception {
+                seedOdishaBalangir();
+
+                byte[] docBytes = "%PDF-1.4\nBalangir Desynced Flags\n%%EOF".getBytes();
+                String hash = AdminResourceService.calculateSha256(docBytes);
+
+                Product desynced = new Product();
+                desynced.setTitle("Balangir Desynced");
+                desynced.setState("Odisha");
+                desynced.setStateSlug("odisha");
+                desynced.setDistrict("Balangir");
+                desynced.setDistrictSlug("balangir");
+                desynced.setResourceScope(Product.SCOPE_DISTRICT);
+                desynced.setContentArea("FREE_DISTRICT_CONTENT");
+                desynced.setCategory("Free");
+                desynced.setCategorySlug("free");
+                desynced.setSectionSlug("free");
+                desynced.setFree(true);
+                desynced.setPrice(0.0);
+                desynced.setPublished(true);
+                desynced.setArchived(false);
+                desynced.setIsDeleted(false);
+                desynced.setContentHash(hash);
+                desynced.setS3Key("states/odisha/balangir/free/desynced.pdf");
+                desynced.setStorageKey("states/odisha/balangir/free/desynced.pdf");
+                desynced = productRepo.save(desynced);
+
+                // Force raw MongoDB state: isPublished=false while published=true
+                mongoTemplate.updateFirst(
+                                Query.query(Criteria.where("_id").is(desynced.getId())),
+                                new Update().set("isPublished", false),
+                                Product.class);
+
+                MockMultipartFile file = new MockMultipartFile("file", "desynced.pdf", "application/pdf", docBytes);
+                mockMvc.perform(multipart("/api/admin/resources/upload")
+                                .file(file)
+                                .param("stateSlug", "odisha")
+                                .param("districtSlug", "balangir")
+                                .param("resourceScope", "DISTRICT")
+                                .param("isFree", "true")
+                                .param("category", "Free")
+                                .param("publish", "true"))
+                                .andExpect(status().isOk())
+                                .andExpect(jsonPath("$.data.published").value(true))
+                                .andExpect(jsonPath("$.data.isPublished").value(true));
+
+                Product reloaded = productRepo.findById(desynced.getId()).orElseThrow();
+                assertTrue(reloaded.hasSyncedPublishedFlags(), "Both isPublished and published must be true in MongoDB");
+
+                mockMvc.perform(get("/api/products/state/odisha/district/balangir"))
+                                .andExpect(status().isOk())
+                                .andExpect(jsonPath("$.data", org.hamcrest.Matchers.hasSize(1)));
+        }
+
+        @Test
+        @WithMockUser(authorities = "ROLE_ADMIN")
+        void testAdminCatalogShowsUnpublishedAndLegacyS3KeysWhilePublicFiltersPublished() throws Exception {
+                seedOdishaBalangir();
+
+                Product legacyUnpublished = new Product();
+                legacyUnpublished.setTitle("Legacy Unpublished Item");
+                legacyUnpublished.setState("Odisha");
+                legacyUnpublished.setStateSlug("odisha");
+                legacyUnpublished.setDistrict("Balangir");
+                legacyUnpublished.setDistrictSlug("balangir");
+                legacyUnpublished.setResourceScope(Product.SCOPE_DISTRICT);
+                legacyUnpublished.setCategory("Free");
+                legacyUnpublished.setFree(true);
+                legacyUnpublished.setPrice(0.0);
+                legacyUnpublished.setPublished(false);
+                legacyUnpublished.setArchived(false);
+                legacyUnpublished.setS3Key("odisha/balangir/free/legacy_unpublished.pdf");
+                legacyUnpublished = productRepo.save(legacyUnpublished);
+
+                Product legacyPublished = new Product();
+                legacyPublished.setTitle("Legacy Published Item");
+                legacyPublished.setState("Odisha");
+                legacyPublished.setStateSlug("odisha");
+                legacyPublished.setDistrict("Balangir");
+                legacyPublished.setDistrictSlug("balangir");
+                legacyPublished.setResourceScope(Product.SCOPE_DISTRICT);
+                legacyPublished.setCategory("Paid");
+                legacyPublished.setFree(false);
+                legacyPublished.setPrice(99.0);
+                legacyPublished.setPublished(true);
+                legacyPublished.setArchived(false);
+                legacyPublished.setS3Key("odisha/balangir/paid/legacy_published.pdf");
+                legacyPublished = productRepo.save(legacyPublished);
+
+                Product canonicalDraft = new Product();
+                canonicalDraft.setTitle("Canonical Draft Item");
+                canonicalDraft.setState("Odisha");
+                canonicalDraft.setStateSlug("odisha");
+                canonicalDraft.setDistrict("Balangir");
+                canonicalDraft.setDistrictSlug("balangir");
+                canonicalDraft.setResourceScope(Product.SCOPE_DISTRICT);
+                canonicalDraft.setCategory("Free");
+                canonicalDraft.setFree(true);
+                canonicalDraft.setPrice(0.0);
+                canonicalDraft.setPublished(false);
+                canonicalDraft.setArchived(false);
+                canonicalDraft.setS3Key("states/odisha/balangir/free/canonical_draft.pdf");
+                canonicalDraft = productRepo.save(canonicalDraft);
+
+                Product archivedItem = new Product();
+                archivedItem.setTitle("Archived Item");
+                archivedItem.setState("Odisha");
+                archivedItem.setStateSlug("odisha");
+                archivedItem.setDistrict("Balangir");
+                archivedItem.setDistrictSlug("balangir");
+                archivedItem.setResourceScope(Product.SCOPE_DISTRICT);
+                archivedItem.setCategory("Free");
+                archivedItem.setFree(true);
+                archivedItem.setPrice(0.0);
+                archivedItem.setPublished(false);
+                archivedItem.setArchived(true);
+                archivedItem.setS3Key("states/odisha/balangir/free/archived.pdf");
+                productRepo.save(archivedItem);
+
+                // Admin catalog must return all 3 active (non-archived) items regardless of isPublished or s3Key prefix
+                mockMvc.perform(get("/api/admin/resources/state/odisha/district/balangir"))
+                                .andExpect(status().isOk())
+                                .andExpect(jsonPath("$.success").value(true))
+                                .andExpect(jsonPath("$.data", org.hamcrest.Matchers.hasSize(3)))
+                                .andExpect(jsonPath("$.data[*].title", org.hamcrest.Matchers.hasItems(
+                                                "Legacy Unpublished Item",
+                                                "Legacy Published Item",
+                                                "Canonical Draft Item")))
+                                .andExpect(jsonPath("$.data[*].title",
+                                                org.hamcrest.Matchers.not(org.hamcrest.Matchers.hasItem("Archived Item"))));
+
+                // Public student endpoint must strictly return ONLY isPublished == true
+                mockMvc.perform(get("/api/products/state/odisha/district/balangir"))
+                                .andExpect(status().isOk())
+                                .andExpect(jsonPath("$.data", org.hamcrest.Matchers.hasSize(1)))
+                                .andExpect(jsonPath("$.data[0].title").value("Legacy Published Item"));
+
+                // Admin toggles Publish -> Unpublish on canonicalDraft
+                mockMvc.perform(patch("/api/admin/resources/" + canonicalDraft.getId() + "/status")
+                                .contentType("application/json")
+                                .content("{\"publish\":true}"))
+                                .andExpect(status().isOk())
+                                .andExpect(jsonPath("$.data.published").value(true))
+                                .andExpect(jsonPath("$.data.isPublished").value(true));
+
+                mockMvc.perform(get("/api/products/state/odisha/district/balangir"))
+                                .andExpect(status().isOk())
+                                .andExpect(jsonPath("$.data", org.hamcrest.Matchers.hasSize(2)));
+
+                mockMvc.perform(patch("/api/admin/resources/" + canonicalDraft.getId() + "/status")
+                                .contentType("application/json")
+                                .content("{\"publish\":false}"))
+                                .andExpect(status().isOk())
+                                .andExpect(jsonPath("$.data.published").value(false))
+                                .andExpect(jsonPath("$.data.isPublished").value(false));
+
+                mockMvc.perform(get("/api/admin/resources/state/odisha/district/balangir"))
+                                .andExpect(status().isOk())
+                                .andExpect(jsonPath("$.data", org.hamcrest.Matchers.hasSize(3)));
+
+                mockMvc.perform(get("/api/products/state/odisha/district/balangir"))
+                                .andExpect(status().isOk())
+                                .andExpect(jsonPath("$.data", org.hamcrest.Matchers.hasSize(1)));
         }
 }

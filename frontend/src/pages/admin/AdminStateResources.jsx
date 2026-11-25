@@ -180,7 +180,7 @@ const AdminStateResources = () => {
     };
 
     const handleStatusToggle = async (resource) => {
-        const nextStatus = !resource.isPublished;
+        const nextStatus = !(resource.published || resource.isPublished);
         setStatusUpdatingId(resource.id);
         try {
             await updateAdminResourceStatus(resource.id, nextStatus);
