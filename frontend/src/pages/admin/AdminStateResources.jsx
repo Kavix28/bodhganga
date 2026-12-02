@@ -27,11 +27,14 @@ import {
 } from 'lucide-react';
 import {
     getAvailableStates,
-    getDistricts,
+    getAdminDistricts,
+    getStateResources,
     getDistrictResources,
     uploadAdminResource,
     updateAdminResourceStatus,
-    archiveAdminResource
+    archiveAdminResource,
+    deleteAdminResource,
+    purgeAdminResources
 } from '../../services/adminService';
 import { decodeMojibake } from '../../utils/formatters';
 import {
@@ -87,6 +90,10 @@ const AdminStateResources = () => {
     const [resourceTab, setResourceTab] = useState('ALL'); // 'ALL' | 'FREE' | 'PAID'
     const [statusUpdatingId, setStatusUpdatingId] = useState(null);
     const [archiveCandidate, setArchiveCandidate] = useState(null);
+    const [deleteCandidate, setDeleteCandidate] = useState(null);
+    const [isDeleting, setIsDeleting] = useState(false);
+    const [purgeConfig, setPurgeConfig] = useState(null);
+    const [isPurging, setIsPurging] = useState(false);
 
     // Load available states on mount
     useEffect(() => {
@@ -122,13 +129,13 @@ const AdminStateResources = () => {
         try {
             // Concurrently fetch districts and state-level resources
             const [rawDistricts, rawStateRes] = await Promise.all([
-                getDistricts(state.stateSlug),
-                getDistrictResources(state.stateSlug, 'general')
+                getAdminDistricts(state.stateSlug),
+                getStateResources(state.stateSlug)
             ]);
 
-            const distList = Array.isArray(rawDistricts) ? rawDistricts : [];
+            const distList = Array.isArray(rawDistricts) ? rawDistricts : (Array.isArray(rawDistricts?.data) ? rawDistricts.data : []);
             setDistricts(distList);
-            const stateResList = Array.isArray(rawStateRes) ? rawStateRes : [];
+            const stateResList = Array.isArray(rawStateRes) ? rawStateRes : (Array.isArray(rawStateRes?.data) ? rawStateRes.data : []);
             setStateResources(stateResList);
 
             if (distList.length > 0) {
@@ -153,7 +160,7 @@ const AdminStateResources = () => {
         setLoadingResources(true);
         try {
             const rawData = await getDistrictResources(stateSlug, districtSlug);
-            const data = Array.isArray(rawData) ? rawData : [];
+            const data = Array.isArray(rawData) ? rawData : (Array.isArray(rawData?.data) ? rawData.data : []);
             setDistrictResources(data);
         } catch (err) {
             console.error('Failed to load district resources:', err);
@@ -167,8 +174,8 @@ const AdminStateResources = () => {
     const fetchStateResources = async (stateSlug) => {
         setLoadingResources(true);
         try {
-            const rawData = await getDistrictResources(stateSlug, 'general');
-            const data = Array.isArray(rawData) ? rawData : [];
+            const rawData = await getStateResources(stateSlug);
+            const data = Array.isArray(rawData) ? rawData : (Array.isArray(rawData?.data) ? rawData.data : []);
             setStateResources(data);
         } catch (err) {
             console.error('Failed to load state resources:', err);
@@ -177,6 +184,21 @@ const AdminStateResources = () => {
         } finally {
             setLoadingResources(false);
         }
+    };
+
+    const refreshCatalogForTarget = async (targetState, targetDistrict) => {
+        const tStateSlug = targetState?.stateSlug || selectedState?.stateSlug;
+        if (!tStateSlug) return;
+        await fetchStateResources(tStateSlug);
+        const tDistSlug = targetDistrict?.districtSlug || selectedDistrict?.districtSlug;
+        if (tDistSlug && tDistSlug !== 'general') {
+            await fetchDistrictResources(tStateSlug, tDistSlug);
+        }
+        const updatedDistList = await getAdminDistricts(tStateSlug).catch(() => null);
+        if (Array.isArray(updatedDistList)) {
+            setDistricts(updatedDistList);
+        }
+        await fetchStates();
     };
 
     const handleStatusToggle = async (resource) => {
@@ -205,9 +227,50 @@ const AdminStateResources = () => {
             setStateResources(prev => prev.filter(r => r.id !== resId));
             setDistrictResources(prev => prev.filter(r => r.id !== resId));
             setArchiveCandidate(null);
+            if (selectedState?.stateSlug) {
+                getAdminDistricts(selectedState.stateSlug).then(d => Array.isArray(d) && setDistricts(d)).catch(() => {});
+            }
         } catch (err) {
             console.error('Failed to archive resource:', err);
             toast.error(err?.message || 'Failed to archive resource');
+        }
+    };
+
+    const handleConfirmDelete = async () => {
+        if (!deleteCandidate || isDeleting) return;
+        const resId = deleteCandidate.id;
+        setIsDeleting(true);
+        try {
+            await deleteAdminResource(resId, true);
+            toast.success('Resource permanently deleted from catalog and S3');
+            setStateResources(prev => prev.filter(r => r.id !== resId));
+            setDistrictResources(prev => prev.filter(r => r.id !== resId));
+            setDeleteCandidate(null);
+            if (selectedState?.stateSlug) {
+                getAdminDistricts(selectedState.stateSlug).then(d => Array.isArray(d) && setDistricts(d)).catch(() => {});
+            }
+        } catch (err) {
+            console.error('Failed to delete resource:', err);
+            toast.error(err?.error || err?.message || 'Failed to permanently delete resource');
+        } finally {
+            setIsDeleting(false);
+        }
+    };
+
+    const handleConfirmPurge = async () => {
+        if (!purgeConfig || isPurging) return;
+        setIsPurging(true);
+        try {
+            const res = await purgeAdminResources({ ...purgeConfig, deleteFromS3: true });
+            const count = res?.data?.deletedCount ?? res?.deletedCount ?? 0;
+            toast.success(`Purged ${count} resource(s) permanently`);
+            setPurgeConfig(null);
+            await refreshCatalogForTarget(selectedState, selectedDistrict);
+        } catch (err) {
+            console.error('Failed to purge resources:', err);
+            toast.error(err?.error || err?.message || 'Failed to purge catalog section');
+        } finally {
+            setIsPurging(false);
         }
     };
 
@@ -231,15 +294,52 @@ const AdminStateResources = () => {
         return rSlug === selectedCategorySlug;
     });
 
-    // District Resources filtered by tab
-    const freeDistrictResources = districtResources.filter(r => r.accessTier === 'FREE' || r.isFree || r.free || r.price === 0);
-    const paidDistrictResources = districtResources.filter(r => r.accessTier === 'PAID' || (!r.isFree && !r.free && r.price > 0));
+    // Strict Free / Paid tier matching on District Resources (never cross-contaminate s3Key / categorySlug / price)
+    const getKeyTier = (r) => {
+        const k = String(r?.s3Key || r?.storageKey || '').replace(/\\/g, '/').toLowerCase();
+        if (k.includes('/free/') || k.startsWith('free/')) return 'FREE';
+        if (k.includes('/paid/') || k.startsWith('paid/')) return 'PAID';
+        return null;
+    };
+    const isStrictFreeResource = (r) => {
+        if (!r) return false;
+        if (getKeyTier(r) === 'PAID') return false;
+        const cat = String(r.categorySlug || r.sectionSlug || r.category || '').trim().toLowerCase();
+        const price = Number(r.price ?? 0);
+        return (r.isFree === true || r.free === true)
+            && (cat === '' || cat === 'free' || cat === 'free-resources')
+            && price === 0;
+    };
+    const isStrictPaidResource = (r) => {
+        if (!r) return false;
+        if (getKeyTier(r) === 'FREE') return false;
+        const cat = String(r.categorySlug || r.sectionSlug || r.category || '').trim().toLowerCase();
+        const price = Number(r.price ?? 0);
+        return r.isFree === false && r.free !== true
+            && (cat === '' || cat === 'paid' || cat === 'paid-resources')
+            && price > 0;
+    };
+
+    const freeDistrictResources = districtResources.filter(isStrictFreeResource);
+    const paidDistrictResources = districtResources.filter(isStrictPaidResource);
 
     const activeDistrictResources = districtResources.filter(r => {
-        if (resourceTab === 'FREE') return r.accessTier === 'FREE' || r.isFree || r.free || r.price === 0;
-        if (resourceTab === 'PAID') return r.accessTier === 'PAID' || (!r.isFree && !r.free && r.price > 0);
+        if (resourceTab === 'FREE') return isStrictFreeResource(r);
+        if (resourceTab === 'PAID') return isStrictPaidResource(r);
         return true;
     });
+
+    const getPurgeTargetCount = () => {
+        if (!purgeConfig) return 0;
+        if (purgeConfig.scope === 'STATE') {
+            return purgeConfig.category && purgeConfig.category !== 'ALL'
+                ? activeStateCategoryResources.length
+                : stateResources.length;
+        }
+        if (purgeConfig.tier === 'FREE') return freeDistrictResources.length;
+        if (purgeConfig.tier === 'PAID') return paidDistrictResources.length;
+        return districtResources.length;
+    };
 
     return (
         <div className="min-h-screen bg-gray-900 text-gray-100 p-6 space-y-6">
@@ -316,9 +416,9 @@ const AdminStateResources = () => {
 
                 <div className="text-xs text-gray-400 font-mono">
                     {contentScope === 'STATE' ? (
-                        <span className="text-amber-300">Target: /state/{selectedState?.stateSlug || ':state'}/{selectedCategorySlug}</span>
+                        <span className="text-amber-300">Target: /api/admin/resources/state/{selectedState?.stateSlug || ':state'}</span>
                     ) : (
-                        <span className="text-emerald-300">Target: /state/{selectedState?.stateSlug || ':state'}/district/{selectedDistrict?.districtSlug || ':district'}/products</span>
+                        <span className="text-emerald-300">Target: /api/admin/resources/state/{selectedState?.stateSlug || ':state'}/district/{selectedDistrict?.districtSlug || ':district'}</span>
                     )}
                 </div>
             </div>
@@ -369,7 +469,7 @@ const AdminStateResources = () => {
                                         <div className="min-w-0 pr-2">
                                             <div className="font-semibold text-xs truncate">{state.name}</div>
                                             <div className="text-[10px] text-gray-500 font-mono">
-                                                {state.districtCount || 0} districts
+                                                {state.districtCount ?? 0} districts
                                             </div>
                                         </div>
                                         <ChevronRight className={`w-4 h-4 shrink-0 ${isSelected ? 'text-amber-400' : 'text-gray-600'}`} />
@@ -484,7 +584,7 @@ const AdminStateResources = () => {
                                                     <div className="min-w-0 pr-2">
                                                         <div className="font-semibold text-xs truncate">{decodeMojibake(district.district)}</div>
                                                         <div className="text-[10px] text-gray-500 font-mono">
-                                                            {district.pdfCount || 0} files
+                                                            {district.pdfCount ?? district.total ?? district.count ?? 0} files
                                                         </div>
                                                     </div>
                                                     <ChevronRight className={`w-4 h-4 shrink-0 ${isSelected ? 'text-amber-400' : 'text-gray-600'}`} />
@@ -510,13 +610,30 @@ const AdminStateResources = () => {
                                 </div>
 
                                 {selectedState && (
-                                    <button
-                                        onClick={() => setIsUploadModalOpen(true)}
-                                        className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-500 hover:bg-amber-600 text-gray-950 font-bold text-xs rounded-xl shadow-md transition-all"
-                                    >
-                                        <Upload className="w-3.5 h-3.5 text-gray-950" />
-                                        <span>Upload {selectedStateCategory}</span>
-                                    </button>
+                                    <div className="flex items-center gap-2">
+                                        {stateResources.length > 0 && (
+                                            <button
+                                                onClick={() => setPurgeConfig({
+                                                    scope: 'STATE',
+                                                    stateSlug: selectedState.stateSlug,
+                                                    category: selectedStateCategory,
+                                                    tier: 'ALL',
+                                                })}
+                                                className="flex items-center gap-1.5 px-3 py-1.5 bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/30 font-semibold text-xs rounded-xl transition-all"
+                                                title="Purge State Catalog Section"
+                                            >
+                                                <Trash2 className="w-3.5 h-3.5" />
+                                                <span>Purge Section</span>
+                                            </button>
+                                        )}
+                                        <button
+                                            onClick={() => setIsUploadModalOpen(true)}
+                                            className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-500 hover:bg-amber-600 text-gray-950 font-bold text-xs rounded-xl shadow-md transition-all"
+                                        >
+                                            <Upload className="w-3.5 h-3.5 text-gray-950" />
+                                            <span>Upload {selectedStateCategory}</span>
+                                        </button>
+                                    </div>
                                 )}
                             </div>
 
@@ -651,11 +768,19 @@ const AdminStateResources = () => {
 
                                                                 <button
                                                                     onClick={() => setArchiveCandidate(res)}
+                                                                    className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-amber-500/10 hover:bg-amber-500/20 text-amber-400 border border-amber-500/30 transition-all"
+                                                                    title="Archive resource (soft-delete)"
+                                                                >
+                                                                    <span>Archive</span>
+                                                                </button>
+
+                                                                <button
+                                                                    onClick={() => setDeleteCandidate(res)}
                                                                     className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/30 transition-all"
-                                                                    title="Archive resource"
+                                                                    title="Delete permanently from MongoDB & S3"
                                                                 >
                                                                     <Trash2 className="w-3.5 h-3.5" />
-                                                                    <span>Archive</span>
+                                                                    <span>Delete</span>
                                                                 </button>
                                                             </div>
                                                         </div>
@@ -677,13 +802,30 @@ const AdminStateResources = () => {
                                 </div>
 
                                 {selectedDistrict && (
-                                    <button
-                                        onClick={() => setIsUploadModalOpen(true)}
-                                        className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-500 hover:bg-amber-600 text-gray-950 font-bold text-xs rounded-xl shadow-md transition-all"
-                                    >
-                                        <Upload className="w-3.5 h-3.5 text-gray-950" />
-                                        <span>Upload</span>
-                                    </button>
+                                    <div className="flex items-center gap-2">
+                                        {districtResources.length > 0 && (
+                                            <button
+                                                onClick={() => setPurgeConfig({
+                                                    scope: 'DISTRICT',
+                                                    stateSlug: selectedState.stateSlug,
+                                                    districtSlug: selectedDistrict.districtSlug,
+                                                    tier: resourceTab,
+                                                })}
+                                                className="flex items-center gap-1.5 px-3 py-1.5 bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/30 font-semibold text-xs rounded-xl transition-all"
+                                                title="Purge District Catalog Section"
+                                            >
+                                                <Trash2 className="w-3.5 h-3.5" />
+                                                <span>Purge Section</span>
+                                            </button>
+                                        )}
+                                        <button
+                                            onClick={() => setIsUploadModalOpen(true)}
+                                            className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-500 hover:bg-amber-600 text-gray-950 font-bold text-xs rounded-xl shadow-md transition-all"
+                                        >
+                                            <Upload className="w-3.5 h-3.5 text-gray-950" />
+                                            <span>Upload</span>
+                                        </button>
+                                    </div>
                                 )}
                             </div>
 
@@ -778,7 +920,7 @@ const AdminStateResources = () => {
                                                                             ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
                                                                             : 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
                                                                     }`}>
-                                                                        {isFree ? 'FREE (₹0)' : 'PAID (₹99)'}
+                                                                        {isFree ? 'FREE (₹0)' : `PAID (₹${res.price || 99})`}
                                                                     </span>
 
                                                                     <span className={`text-[10px] font-bold px-2 py-0.5 rounded uppercase tracking-wider flex items-center gap-1 ${
@@ -803,7 +945,7 @@ const AdminStateResources = () => {
 
                                                             <div className="text-right">
                                                                 <span className="text-sm font-bold text-white font-mono">
-                                                                    {isFree ? '₹0' : '₹99'}
+                                                                    {isFree ? '₹0' : `₹${res.price || 99}`}
                                                                 </span>
                                                             </div>
                                                         </div>
@@ -848,11 +990,19 @@ const AdminStateResources = () => {
 
                                                                 <button
                                                                     onClick={() => setArchiveCandidate(res)}
+                                                                    className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-amber-500/10 hover:bg-amber-500/20 text-amber-400 border border-amber-500/30 transition-all"
+                                                                    title="Archive resource (soft-delete)"
+                                                                >
+                                                                    <span>Archive</span>
+                                                                </button>
+
+                                                                <button
+                                                                    onClick={() => setDeleteCandidate(res)}
                                                                     className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/30 transition-all"
-                                                                    title="Archive resource"
+                                                                    title="Delete permanently from MongoDB & S3"
                                                                 >
                                                                     <Trash2 className="w-3.5 h-3.5" />
-                                                                    <span>Archive</span>
+                                                                    <span>Delete</span>
                                                                 </button>
                                                             </div>
                                                         </div>
@@ -887,12 +1037,7 @@ const AdminStateResources = () => {
                         }
                         const tStateSlug = mState?.stateSlug || selectedState?.stateSlug;
                         if (tStateSlug) {
-                            await fetchStateResources(tStateSlug);
-                            const tDistSlug = mDistrict?.districtSlug || selectedDistrict?.districtSlug;
-                            if (tDistSlug && tDistSlug !== 'general') {
-                                await fetchDistrictResources(tStateSlug, tDistSlug);
-                            }
-                            await fetchStates();
+                            await refreshCatalogForTarget(mState, mDistrict);
                         }
                     }}
                     onSuccess={async (targetCategory, targetScope, mState, mDistrict, authoritativeResource) => {
@@ -923,12 +1068,7 @@ const AdminStateResources = () => {
                         }
                         const tStateSlug = mState?.stateSlug || selectedState?.stateSlug;
                         if (tStateSlug) {
-                            await fetchStateResources(tStateSlug);
-                            const tDistSlug = mDistrict?.districtSlug || selectedDistrict?.districtSlug;
-                            if (tDistSlug && tDistSlug !== 'general') {
-                                await fetchDistrictResources(tStateSlug, tDistSlug);
-                            }
-                            await fetchStates();
+                            await refreshCatalogForTarget(mState, mDistrict);
                         }
                     }}
                 />
@@ -959,9 +1099,118 @@ const AdminStateResources = () => {
                             </button>
                             <button
                                 onClick={handleConfirmArchive}
-                                className="px-5 py-2 text-xs font-semibold bg-red-600 hover:bg-red-500 text-white rounded-xl shadow-lg transition-all"
+                                className="px-5 py-2 text-xs font-semibold bg-amber-600 hover:bg-amber-500 text-white rounded-xl shadow-lg transition-all"
                             >
                                 Archive Resource
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {/* ── CONFIRM PERMANENT DELETE DIALOG ──────────────────────────────── */}
+            {deleteCandidate && (
+                <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm animate-fadeIn">
+                    <div className="bg-gray-800 border border-red-500/40 rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4">
+                        <div className="flex items-center gap-3 text-red-400">
+                            <Trash2 className="w-6 h-6" />
+                            <h3 className="text-lg font-bold text-white">Delete Resource Permanently?</h3>
+                        </div>
+
+                        <p className="text-sm text-gray-300 leading-relaxed">
+                            Permanently delete <span className="font-semibold text-white">"{deleteCandidate.title}"</span>?
+                        </p>
+                        <div className="p-3 bg-red-500/10 border border-red-500/20 rounded-xl text-xs text-red-300 space-y-1">
+                            <div>This removes the MongoDB document and deletes its S3 object if unreferenced by any other record. This action cannot be undone.</div>
+                            {deleteCandidate.s3Key && (
+                                <div className="font-mono text-[11px] text-red-200/80 truncate">S3: {deleteCandidate.s3Key}</div>
+                            )}
+                        </div>
+
+                        <div className="flex items-center justify-end gap-3 pt-3 border-t border-gray-700">
+                            <button
+                                onClick={() => setDeleteCandidate(null)}
+                                disabled={isDeleting}
+                                className="px-4 py-2 text-xs font-semibold text-gray-400 hover:text-white transition-all"
+                            >
+                                Cancel
+                            </button>
+                            <button
+                                onClick={handleConfirmDelete}
+                                disabled={isDeleting}
+                                className="px-5 py-2 text-xs font-semibold bg-red-600 hover:bg-red-500 text-white rounded-xl shadow-lg transition-all disabled:opacity-50"
+                            >
+                                {isDeleting ? 'Deleting...' : 'Delete Permanently'}
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {/* ── CONFIRM PURGE SECTION DIALOG ──────────────────────────────────── */}
+            {purgeConfig && (
+                <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm animate-fadeIn">
+                    <div className="bg-gray-800 border border-red-500/40 rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4">
+                        <div className="flex items-center gap-3 text-red-400">
+                            <AlertTriangle className="w-7 h-7" />
+                            <h3 className="text-lg font-bold text-white">Purge Catalog Section</h3>
+                        </div>
+
+                        <div className="text-xs text-gray-300 space-y-2 bg-gray-900/60 p-3 rounded-xl border border-gray-700">
+                            <div>Scope: <span className="font-bold text-white">{purgeConfig.scope}</span></div>
+                            <div>State: <span className="font-bold text-white">{decodeMojibake(selectedState?.name || purgeConfig.stateSlug)}</span></div>
+                            {purgeConfig.scope === 'DISTRICT' ? (
+                                <>
+                                    <div>District: <span className="font-bold text-white">{decodeMojibake(selectedDistrict?.district || purgeConfig.districtSlug)}</span></div>
+                                    <div className="pt-1">
+                                        <label className="block text-[11px] text-gray-400 mb-1">Tier to Purge</label>
+                                        <select
+                                            value={purgeConfig.tier}
+                                            onChange={(e) => setPurgeConfig(prev => ({ ...prev, tier: e.target.value }))}
+                                            className="w-full bg-gray-900 border border-gray-700 rounded-lg px-2.5 py-1.5 text-xs text-white"
+                                        >
+                                            <option value="ALL">ALL ({districtResources.length} resources)</option>
+                                            <option value="FREE">FREE ONLY ({freeDistrictResources.length} resources)</option>
+                                            <option value="PAID">PAID ONLY ({paidDistrictResources.length} resources)</option>
+                                        </select>
+                                    </div>
+                                </>
+                            ) : (
+                                <div className="pt-1">
+                                    <label className="block text-[11px] text-gray-400 mb-1">Category Filter</label>
+                                    <select
+                                        value={purgeConfig.category || 'ALL'}
+                                        onChange={(e) => setPurgeConfig(prev => ({ ...prev, category: e.target.value }))}
+                                        className="w-full bg-gray-900 border border-gray-700 rounded-lg px-2.5 py-1.5 text-xs text-white"
+                                    >
+                                        <option value={selectedStateCategory}>Only {selectedStateCategory} ({activeStateCategoryResources.length} resources)</option>
+                                        <option value="ALL">ALL State Categories ({stateResources.length} resources)</option>
+                                    </select>
+                                </div>
+                            )}
+                            <div className="pt-1 text-red-300 font-semibold">
+                                Exact items to permanently delete: {getPurgeTargetCount()}
+                            </div>
+                        </div>
+
+                        <div className="p-3 bg-red-500/10 border border-red-500/20 rounded-xl text-xs text-red-300">
+                            This permanently deletes matching records from MongoDB and cleans up their unreferenced S3 objects before re-uploading.
+                        </div>
+
+                        <div className="flex items-center justify-end gap-3 pt-3 border-t border-gray-700">
+                            <button
+                                onClick={() => setPurgeConfig(null)}
+                                disabled={isPurging}
+                                className="px-4 py-2 text-xs font-semibold text-gray-400 hover:text-white transition-all"
+                            >
+                                Cancel
+                            </button>
+                            <button
+                                onClick={handleConfirmPurge}
+                                disabled={isPurging}
+                                className="px-5 py-2 text-xs font-semibold bg-red-600 hover:bg-red-500 text-white rounded-xl shadow-lg transition-all disabled:opacity-50"
+                            >
+                                {isPurging ? 'Purging...' : `Purge ${getPurgeTargetCount()} Item(s)`}
                             </button>
                         </div>
                     </div>
@@ -1054,8 +1303,8 @@ const AdminResourceUploadModal = ({
         if (!nextState) return;
         setModalState(nextState);
         try {
-            const rawDistricts = await getDistricts(nextState.stateSlug);
-            const distList = Array.isArray(rawDistricts) ? rawDistricts : [];
+            const rawDistricts = await getAdminDistricts(nextState.stateSlug);
+            const distList = Array.isArray(rawDistricts) ? rawDistricts : (Array.isArray(rawDistricts?.data) ? rawDistricts.data : []);
             setModalDistricts(distList);
             if (distList.length > 0) {
                 setModalDistrict(distList[0]);

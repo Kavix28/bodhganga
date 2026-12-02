@@ -5,7 +5,9 @@ import com.bodhganga.bodhganga.entity.State;
 import com.bodhganga.bodhganga.repo.ProductRepo;
 import com.bodhganga.bodhganga.repo.StateRepo;
 import com.bodhganga.bodhganga.services.AdminResourceService;
+import com.bodhganga.bodhganga.services.S3RecoveryService;
 import com.bodhganga.bodhganga.services.S3Service;
+import com.bodhganga.bodhganga.services.SelfHealingService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -959,5 +961,247 @@ public class AdminResourceSystemTests {
                 mockMvc.perform(get("/api/products/state/odisha/district/balangir"))
                                 .andExpect(status().isOk())
                                 .andExpect(jsonPath("$.data", org.hamcrest.Matchers.hasSize(1)));
+        }
+
+        @Test
+        @WithMockUser(authorities = "ROLE_ADMIN")
+        void testOdishaDistrictAndFileCountsAndStateEndpointCaseInsensitive() throws Exception {
+                seedOdishaBalangir();
+
+                Product upperDraft = new Product();
+                upperDraft.setTitle("Balangir Uppercase State Draft");
+                upperDraft.setState("Odisha");
+                upperDraft.setStateSlug("Odisha");
+                upperDraft.setDistrict("Balangir");
+                upperDraft.setDistrictSlug("Balangir");
+                upperDraft.setResourceScope(Product.SCOPE_DISTRICT);
+                upperDraft.setCategory("Free");
+                upperDraft.setFree(true);
+                upperDraft.setPrice(0.0);
+                upperDraft.setPublished(false);
+                upperDraft.setArchived(false);
+                upperDraft.setS3Key("odisha/balangir/free/upper_draft.pdf");
+                productRepo.save(upperDraft);
+
+                Product pubItem = new Product();
+                pubItem.setTitle("Balangir Published Guide");
+                pubItem.setState("Odisha");
+                pubItem.setStateSlug("odisha");
+                pubItem.setDistrict("Balangir");
+                pubItem.setDistrictSlug("balangir");
+                pubItem.setResourceScope(Product.SCOPE_DISTRICT);
+                pubItem.setCategory("Paid");
+                pubItem.setFree(false);
+                pubItem.setPrice(99.0);
+                pubItem.setPublished(true);
+                pubItem.setArchived(false);
+                pubItem.setS3Key("states/odisha/balangir/paid/pub_guide.pdf");
+                productRepo.save(pubItem);
+
+                Product stateHistory = new Product();
+                stateHistory.setTitle("Odisha History Book");
+                stateHistory.setState("Odisha");
+                stateHistory.setStateSlug("odisha");
+                stateHistory.setDistrict("general");
+                stateHistory.setDistrictSlug("general");
+                stateHistory.setResourceScope(Product.SCOPE_STATE);
+                stateHistory.setCategory("History");
+                stateHistory.setCategorySlug("history");
+                stateHistory.setFree(true);
+                stateHistory.setPrice(0.0);
+                stateHistory.setPublished(false);
+                stateHistory.setArchived(false);
+                productRepo.save(stateHistory);
+
+                // /api/states/available includes districtCount for Odisha (4 seeded districts)
+                mockMvc.perform(get("/api/states/available"))
+                                .andExpect(status().isOk())
+                                .andExpect(jsonPath("$[?(@.stateSlug == 'odisha')].districtCount",
+                                                org.hamcrest.Matchers.hasItem(4)));
+
+                // Public /api/states/odisha/districts returns published-only pdfCount=1
+                mockMvc.perform(get("/api/states/odisha/districts"))
+                                .andExpect(status().isOk())
+                                .andExpect(jsonPath("$[?(@.districtSlug == 'balangir')].pdfCount",
+                                                org.hamcrest.Matchers.hasItem(1)));
+
+                // Admin /api/admin/resources/state/odisha/districts includes unpublished & uppercase records -> 2
+                mockMvc.perform(get("/api/admin/resources/state/odisha/districts"))
+                                .andExpect(status().isOk())
+                                .andExpect(jsonPath("$.success").value(true))
+                                .andExpect(jsonPath("$.data[?(@.districtSlug == 'balangir')].pdfCount",
+                                                org.hamcrest.Matchers.hasItem(2)));
+
+                // Admin /api/admin/resources/state/odisha returns state-level resources
+                mockMvc.perform(get("/api/admin/resources/state/odisha"))
+                                .andExpect(status().isOk())
+                                .andExpect(jsonPath("$.success").value(true))
+                                .andExpect(jsonPath("$.data", org.hamcrest.Matchers.hasSize(1)))
+                                .andExpect(jsonPath("$.data[0].title").value("Odisha History Book"));
+        }
+
+        @Test
+        @WithMockUser(authorities = "ROLE_ADMIN")
+        void testOdishaBalangirStrictFreePaidTierIsolationAndSameHashCoexistence() throws Exception {
+                seedOdishaBalangir();
+
+                MockMultipartFile freeFile = new MockMultipartFile("file", "1_Foundation_Notes.pdf", "application/pdf",
+                                VALID_PDF_BYTES);
+                MockMultipartFile paidFileSameBytes = new MockMultipartFile("file", "3_Mains_Writing_Model_Answer.pdf",
+                                "application/pdf", VALID_PDF_BYTES);
+
+                mockMvc.perform(multipart("/api/admin/resources/upload")
+                                .file(freeFile)
+                                .param("stateSlug", "odisha")
+                                .param("districtSlug", "balangir")
+                                .param("resourceScope", "DISTRICT")
+                                .param("isFree", "true")
+                                .param("category", "Free")
+                                .param("title", "1- Foundation Notes")
+                                .param("publishNow", "true"))
+                                .andExpect(status().isOk())
+                                .andExpect(jsonPath("$.isDuplicate").value(false))
+                                .andExpect(jsonPath("$.isReclassified").value(false))
+                                .andExpect(jsonPath("$.data.isFree").value(true))
+                                .andExpect(jsonPath("$.data.price").value(0.0))
+                                .andExpect(jsonPath("$.data.categorySlug").value("free"))
+                                .andExpect(jsonPath("$.data.contentArea").value("FREE_DISTRICT_CONTENT"))
+                                .andExpect(jsonPath("$.data.s3Key").value(org.hamcrest.Matchers.startsWith("states/odisha/balangir/free/")));
+
+                mockMvc.perform(multipart("/api/admin/resources/upload")
+                                .file(paidFileSameBytes)
+                                .param("stateSlug", "odisha")
+                                .param("districtSlug", "balangir")
+                                .param("resourceScope", "DISTRICT")
+                                .param("isFree", "false")
+                                .param("category", "Paid")
+                                .param("price", "149")
+                                .param("title", "3- Mains Writing Model Answer")
+                                .param("publishNow", "true"))
+                                .andExpect(status().isOk())
+                                .andExpect(jsonPath("$.isDuplicate").value(false))
+                                .andExpect(jsonPath("$.isReclassified").value(false))
+                                .andExpect(jsonPath("$.data.isFree").value(false))
+                                .andExpect(jsonPath("$.data.price").value(149.0))
+                                .andExpect(jsonPath("$.data.categorySlug").value("paid"))
+                                .andExpect(jsonPath("$.data.contentArea").value("PAID_DISTRICT_RESOURCES"))
+                                .andExpect(jsonPath("$.data.s3Key").value(org.hamcrest.Matchers.startsWith("states/odisha/balangir/paid/")));
+
+                assertEquals(2, productRepo.count());
+
+                // Strict tier filtering returns only the matching tier
+                mockMvc.perform(get("/api/admin/resources/state/odisha/district/balangir").param("tier", "FREE"))
+                                .andExpect(status().isOk())
+                                .andExpect(jsonPath("$.data", org.hamcrest.Matchers.hasSize(1)))
+                                .andExpect(jsonPath("$.data[0].title").value("1- Foundation Notes"));
+
+                mockMvc.perform(get("/api/admin/resources/state/odisha/district/balangir").param("tier", "PAID"))
+                                .andExpect(status().isOk())
+                                .andExpect(jsonPath("$.data", org.hamcrest.Matchers.hasSize(1)))
+                                .andExpect(jsonPath("$.data[0].title").value("3- Mains Writing Model Answer"));
+
+                mockMvc.perform(get("/api/products/state/odisha/district/balangir").param("tier", "PAID"))
+                                .andExpect(status().isOk())
+                                .andExpect(jsonPath("$.data", org.hamcrest.Matchers.hasSize(1)))
+                                .andExpect(jsonPath("$.data[0].title").value("3- Mains Writing Model Answer"));
+        }
+
+        @Test
+        @WithMockUser(authorities = "ROLE_ADMIN")
+        void testPermanentDeleteAndBulkPurgeCleansMongoAndUnreferencedS3Keys() throws Exception {
+                seedOdishaBalangir();
+
+                byte[] freeBytes1 = "%PDF-1.4\nFree 1\n%%EOF".getBytes();
+                byte[] freeBytes2 = "%PDF-1.4\nFree 2\n%%EOF".getBytes();
+                byte[] paidBytes = "%PDF-1.4\nPaid 1\n%%EOF".getBytes();
+
+                mockMvc.perform(multipart("/api/admin/resources/upload")
+                                .file(new MockMultipartFile("file", "free1.pdf", "application/pdf", freeBytes1))
+                                .param("stateSlug", "odisha").param("districtSlug", "balangir")
+                                .param("isFree", "true").param("category", "Free").param("title", "Free 1"))
+                                .andExpect(status().isOk());
+                mockMvc.perform(multipart("/api/admin/resources/upload")
+                                .file(new MockMultipartFile("file", "free2.pdf", "application/pdf", freeBytes2))
+                                .param("stateSlug", "odisha").param("districtSlug", "balangir")
+                                .param("isFree", "true").param("category", "Free").param("title", "Free 2"))
+                                .andExpect(status().isOk());
+                mockMvc.perform(multipart("/api/admin/resources/upload")
+                                .file(new MockMultipartFile("file", "paid1.pdf", "application/pdf", paidBytes))
+                                .param("stateSlug", "odisha").param("districtSlug", "balangir")
+                                .param("isFree", "false").param("category", "Paid").param("title", "Paid 1"))
+                                .andExpect(status().isOk());
+
+                Product free1 = productRepo.findAll().stream().filter(p -> "Free 1".equals(p.getTitle())).findFirst().orElseThrow();
+
+                mockMvc.perform(delete("/api/admin/resources/" + free1.getId()).param("deleteFromS3", "true"))
+                                .andExpect(status().isOk())
+                                .andExpect(jsonPath("$.success").value(true))
+                                .andExpect(jsonPath("$.data.deleted").value(true))
+                                .andExpect(jsonPath("$.data.s3DeletedCount").value(1));
+
+                assertFalse(productRepo.existsById(free1.getId()));
+                verify(s3Service, times(1)).deleteObject(free1.getS3Key());
+
+                // Purge remaining FREE items in Balangir -> deletes Free 2, keeps Paid 1 untouched
+                mockMvc.perform(delete("/api/admin/resources/purge")
+                                .param("scope", "DISTRICT")
+                                .param("stateSlug", "odisha")
+                                .param("districtSlug", "balangir")
+                                .param("tier", "FREE")
+                                .param("deleteFromS3", "true"))
+                                .andExpect(status().isOk())
+                                .andExpect(jsonPath("$.success").value(true))
+                                .andExpect(jsonPath("$.data.deletedCount").value(1))
+                                .andExpect(jsonPath("$.data.s3DeletedCount").value(1));
+
+                List<Product> remaining = productRepo.findAll();
+                assertEquals(1, remaining.size());
+                assertEquals("Paid 1", remaining.get(0).getTitle());
+        }
+
+        @Test
+        @WithMockUser(authorities = "ROLE_USER")
+        void testNonAdminCannotDeleteOrPurgeResources() throws Exception {
+                mockMvc.perform(delete("/api/admin/resources/some-id").param("deleteFromS3", "true"))
+                                .andExpect(status().isForbidden());
+                mockMvc.perform(delete("/api/admin/resources/purge")
+                                .param("scope", "DISTRICT").param("stateSlug", "odisha").param("districtSlug", "balangir"))
+                                .andExpect(status().isForbidden());
+        }
+
+        @Test
+        @WithMockUser(authorities = "ROLE_ADMIN")
+        void testBackgroundSyncAndRecoveryNeverAlterAdminManagedResources() throws Exception {
+                seedOdishaBalangir();
+
+                MockMultipartFile paidFile = new MockMultipartFile("file", "2_Advanced_MCQ_Bank.pdf",
+                                "application/pdf", VALID_PDF_BYTES);
+                mockMvc.perform(multipart("/api/admin/resources/upload")
+                                .file(paidFile)
+                                .param("stateSlug", "odisha")
+                                .param("districtSlug", "balangir")
+                                .param("isFree", "false")
+                                .param("category", "Paid")
+                                .param("title", "2- Advanced MCQ Bank")
+                                .param("publishNow", "true"))
+                                .andExpect(status().isOk());
+
+                Product adminDoc = productRepo.findAll().get(0);
+                assertTrue(adminDoc.isAdminManaged());
+                when(s3Service.listObjects()).thenReturn(List.of(adminDoc.getS3Key()));
+
+                S3RecoveryService recoveryService = new S3RecoveryService(s3Service, productRepo);
+                S3RecoveryService.RecoveryResult recoveryResult = recoveryService.recoverS3ObjectsToProducts();
+                assertEquals(0, recoveryResult.getImported());
+
+                SelfHealingService selfHealingService = new SelfHealingService(productRepo, s3Service);
+                selfHealingService.runSelfHealingAudit();
+
+                Product reloaded = productRepo.findById(adminDoc.getId()).orElseThrow();
+                assertTrue(reloaded.hasSyncedPublishedFlags());
+                assertFalse(reloaded.isArchived());
+                assertFalse(Boolean.TRUE.equals(reloaded.getIsDeleted()));
+                assertFalse(reloaded.isFree());
+                assertEquals("Admin Direct Upload", reloaded.getSource());
         }
 }

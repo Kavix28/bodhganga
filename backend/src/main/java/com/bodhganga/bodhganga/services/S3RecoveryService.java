@@ -98,8 +98,12 @@ public class S3RecoveryService {
             }
 
             try {
-                // Idempotent check: Skip duplicates using s3Key
-                if (productRepo.existsByS3Key(s3Key)) {
+                String canonicalKey = s3Service.getObjectKey(s3Key);
+                // Idempotent check: Skip existing s3Key/storageKey so admin-managed or active records are untouched
+                if (productRepo.existsByS3Key(s3Key)
+                        || (canonicalKey != null && productRepo.existsByS3Key(canonicalKey))
+                        || productRepo.existsByStorageKey(s3Key)
+                        || (canonicalKey != null && productRepo.existsByStorageKey(canonicalKey))) {
                     skipped++;
                     continue;
                 }
@@ -112,6 +116,22 @@ public class S3RecoveryService {
 
                 // Extract metadata via central production utility
                 HierarchicalMetadata metadata = ProductMetadataUtil.extractMetadata(folderPath, fileName);
+
+                // Skip re-ingesting files into destinations managed via Admin Direct Upload
+                List<Product> stateProducts = metadata.stateSlug != null
+                        ? productRepo.findByStateSlugIgnoreCase(metadata.stateSlug)
+                        : Collections.emptyList();
+                boolean adminManagedDest = stateProducts != null && stateProducts.stream().anyMatch(p ->
+                        p != null
+                                && !Boolean.TRUE.equals(p.getIsDeleted())
+                                && !p.isArchived()
+                                && p.isAdminManaged()
+                                && (metadata.districtSlug == null
+                                        || metadata.districtSlug.equalsIgnoreCase(p.getDistrictSlug())));
+                if (adminManagedDest) {
+                    skipped++;
+                    continue;
+                }
 
                 Product product = buildProductFromMetadata(s3Key, fileName, metadata);
                 productRepo.save(product);

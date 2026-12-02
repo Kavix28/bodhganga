@@ -525,6 +525,46 @@ public void setContentHash(String contentHash) {
                 || clean.equals(SLUG_HERITAGE_SITES);
     }
 
+    public static Boolean inferTierIsFreeFromS3Key(String key) {
+        if (key == null || key.isBlank()) return null;
+        String lower = key.replace('\\', '/').toLowerCase();
+        if (lower.contains("/free/") || lower.startsWith("free/")) return Boolean.TRUE;
+        if (lower.contains("/paid/") || lower.startsWith("paid/")) return Boolean.FALSE;
+        return null;
+    }
+
+    public boolean matchesStrictTier(boolean wantFree) {
+        String key = (s3Key != null && !s3Key.isBlank()) ? s3Key : storageKey;
+        Boolean keyTier = inferTierIsFreeFromS3Key(key);
+        if (keyTier != null && keyTier.booleanValue() != wantFree) {
+            return false;
+        }
+        if (wantFree) {
+            return this.isFree
+                    && "free".equalsIgnoreCase(this.categorySlug)
+                    && (this.price == null || this.price == 0.0);
+        }
+        return !this.isFree
+                && "paid".equalsIgnoreCase(this.categorySlug)
+                && this.price != null && this.price > 0.0;
+    }
+
+    public boolean hasConsistentKeyAndTier() {
+        String key = (s3Key != null && !s3Key.isBlank()) ? s3Key : storageKey;
+        Boolean keyTier = inferTierIsFreeFromS3Key(key);
+        return keyTier == null || keyTier.booleanValue() == this.isFree;
+    }
+
+    public boolean isAdminManaged() {
+        if ("Admin Direct Upload".equalsIgnoreCase(this.source)) {
+            return true;
+        }
+        return Boolean.FALSE.equals(this.importedFromDrive)
+                && (this.googleDriveFileId == null || this.googleDriveFileId.isBlank())
+                && (this.contentHash != null || this.resourceScope != null
+                        || (this.s3Key != null && this.s3Key.startsWith("states/")));
+    }
+
     public String getRawResourceScope() {
         return this.resourceScope;
     }

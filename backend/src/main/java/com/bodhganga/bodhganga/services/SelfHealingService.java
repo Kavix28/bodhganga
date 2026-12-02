@@ -64,12 +64,14 @@ public class SelfHealingService {
                     repairedVersions++;
                 }
 
-                // Deactivate all older duplicates / versions from active frontend search
+                // Deactivate all older duplicates / versions from active frontend search (never touch admin-managed items)
                 for (int i = 1; i < group.size(); i++) {
                     Product oldVer = group.get(i);
+                    if (oldVer.isAdminManaged()) continue;
                     if (Boolean.TRUE.equals(oldVer.getIsLatestVersion()) || oldVer.isPublished()) {
                         oldVer.setIsLatestVersion(false);
                         oldVer.setPublished(false);
+                        oldVer.setPublishedField(false);
                         productRepo.save(oldVer);
                         duplicatesDisabled++;
                     }
@@ -77,8 +79,9 @@ public class SelfHealingService {
             }
         }
 
-        // Heal missing stateSlug, categorySlug, or breadcrumbs
+        // Heal missing stateSlug, categorySlug, or breadcrumbs (skip admin-managed products)
         for (Product p : products) {
+            if (p == null || p.isAdminManaged()) continue;
             boolean modified = false;
             if (p.getState() != null && (p.getStateSlug() == null || p.getStateSlug().isBlank())) {
                 p.setStateSlug(Product.generateSlug(p.getState()));

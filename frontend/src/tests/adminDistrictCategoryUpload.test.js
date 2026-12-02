@@ -98,4 +98,24 @@ assert.ok(adminContent.includes("failedCount"), 'Queue runner must calculate fai
 assert.ok(adminContent.includes("Newly Uploaded") && adminContent.includes("Reclassified") && adminContent.includes("Already Cataloged"), 'Summary alert must render distinct metrics for uploaded, reclassified, and cataloged');
 console.log('✅ TEST 11 PASSED: Queue summary correctly isolates newly uploaded, reclassified, already cataloged, and failed items.');
 
+// 12. AdminStateResources wiring & response envelope parsing
+const adminServicePath = path.join(__dirname, '../services/adminService.js');
+const adminServiceContent = fs.readFileSync(adminServicePath, 'utf8');
+assert.ok(adminServiceContent.includes('/admin/resources/state/${stateSlug}/district/${districtSlug}'), 'adminService must fetch district resources from /admin/resources/state/{stateSlug}/district/{districtSlug}');
+assert.ok(adminServiceContent.includes('/admin/resources/state/${stateSlug}/districts'), 'adminService must fetch admin district counts from /admin/resources/state/{stateSlug}/districts');
+assert.ok(adminServiceContent.includes('`/admin/resources/state/${stateSlug}`'), 'adminService must fetch state resources from /admin/resources/state/{stateSlug}');
+assert.ok(adminServiceContent.includes('r?.data?.data') && adminServiceContent.includes('r?.data'), 'adminService list unwrapper must support both res.data.data and res.data');
+assert.ok(adminContent.includes('Target: /api/admin/resources/state/'), 'AdminStateResources Target badge must display /api/admin/resources/state/... endpoint');
+assert.ok(adminContent.includes('state.districtCount ?? 0'), 'Column 1 must display state.districtCount');
+assert.ok(adminContent.includes('district.pdfCount ?? district.total ?? district.count ?? 0'), 'Column 2 must display district file counts with fallback');
+console.log('✅ TEST 12 PASSED: AdminStateResources wired to admin resource endpoints with safe envelope parsing and count bindings.');
+
+// 13. Permanent Delete, Bulk Purge, and Strict Free/Paid tab separation
+assert.ok(adminServiceContent.includes('deleteAdminResource') && adminServiceContent.includes('?deleteFromS3='), 'adminService must expose hard deleteAdminResource with deleteFromS3 param');
+assert.ok(adminServiceContent.includes('purgeAdminResources') && adminServiceContent.includes('/admin/resources/purge?'), 'adminService must expose purgeAdminResources endpoint');
+assert.ok(adminServiceContent.includes('/admin/resources/${id}/archive'), 'adminService archiveAdminResource must route to PATCH /archive');
+assert.ok(adminContent.includes('isStrictFreeResource') && adminContent.includes('isStrictPaidResource'), 'AdminStateResources must strictly filter Free vs Paid tabs using s3Key, isFree, categorySlug, and price');
+assert.ok(adminContent.includes('Purge Section') && adminContent.includes('Delete Resource Permanently?'), 'AdminStateResources must render Purge Section button and Permanent Delete modal');
+console.log('✅ TEST 13 PASSED: Hard delete, bulk purge, and strict Free/Paid tab separation verified.');
+
 console.log('\n🎉 ALL ARCHITECTURAL REGRESSION TESTS PASSED SUCCESSFULLY!');

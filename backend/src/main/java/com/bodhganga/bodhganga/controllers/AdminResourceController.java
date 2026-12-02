@@ -8,6 +8,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
@@ -16,6 +17,7 @@ import java.util.Map;
 
 @RestController
 @RequestMapping("/api/admin/resources")
+@PreAuthorize("hasRole('ADMIN')")
 public class AdminResourceController {
 
     private static final Logger log = LoggerFactory.getLogger(AdminResourceController.class);
@@ -29,6 +31,21 @@ public class AdminResourceController {
         this.s3Service = s3Service;
     }
 
+    @GetMapping("/state/{stateSlug}")
+    public ResponseEntity<Map<String, Object>> getStateResources(
+            @PathVariable("stateSlug") String stateSlug) {
+        return wrapData(() -> adminResourceService.getDistrictResources(stateSlug, "general"));
+    }
+
+    /**
+     * Admin Endpoint to list all canonical districts and active (published + unpublished) resource counts for a state.
+     */
+    @GetMapping("/state/{stateSlug}/districts")
+    public ResponseEntity<Map<String, Object>> getStateDistricts(
+            @PathVariable("stateSlug") String stateSlug) {
+        return wrapData(() -> adminResourceService.getStateDistrictCounts(stateSlug));
+    }
+
     /**
      * Admin Endpoint to List All Active (Non-Archived) Resources for a District
      * Returns both published and unpublished resources so admins can manage their
@@ -37,12 +54,16 @@ public class AdminResourceController {
     @GetMapping("/state/{stateSlug}/district/{districtSlug}")
     public ResponseEntity<Map<String, Object>> getDistrictResources(
             @PathVariable("stateSlug") String stateSlug,
-            @PathVariable("districtSlug") String districtSlug) {
+            @PathVariable("districtSlug") String districtSlug,
+            @RequestParam(value = "tier", required = false) String tier) {
+        return wrapData(() -> adminResourceService.getDistrictResources(stateSlug, districtSlug, tier));
+    }
+
+    private ResponseEntity<Map<String, Object>> wrapData(java.util.function.Supplier<?> supplier) {
         Map<String, Object> response = new HashMap<>();
         try {
-            var products = adminResourceService.getDistrictResources(stateSlug, districtSlug);
             response.put("success", true);
-            response.put("data", products);
+            response.put("data", supplier.get());
             return ResponseEntity.ok(response);
         } catch (Exception e) {
             response.put("success", false);
@@ -68,12 +89,13 @@ public class AdminResourceController {
             @RequestParam(value = "title", required = false) String title,
             @RequestParam(value = "description", required = false) String description,
             @RequestParam(value = "publish", required = false) Boolean publish,
-            @RequestParam(value = "publishNow", required = false) Boolean publishNow) {
+            @RequestParam(value = "publishNow", required = false) Boolean publishNow,
+            @RequestParam(value = "price", required = false) Double price) {
         Map<String, Object> response = new HashMap<>();
         try {
             boolean effectivePublish = publishNow != null ? publishNow : (publish != null ? publish : true);
             ResourceUploadResult result = adminResourceService.uploadResource(
-                    file, stateSlug, districtSlug, resourceScope, isFree, category, title, description, effectivePublish);
+                    file, stateSlug, districtSlug, resourceScope, isFree, category, title, description, effectivePublish, price);
 
             Product p = result.getProduct();
             Map<String, Object> data = new HashMap<>();
@@ -187,7 +209,7 @@ public class AdminResourceController {
     /**
      * Admin Endpoint to Soft-Delete / Archive a Resource
      */
-    @DeleteMapping("/{id}")
+    @PatchMapping("/{id}/archive")
     public ResponseEntity<Map<String, Object>> archiveResource(@PathVariable("id") String id) {
         Map<String, Object> response = new HashMap<>();
         try {
@@ -195,6 +217,61 @@ public class AdminResourceController {
             response.put("success", true);
             response.put("message", "Resource archived successfully.");
             response.put("data", Map.of("id", archived.getId(), "archived", archived.isArchived()));
+            return ResponseEntity.ok(response);
+        } catch (IllegalArgumentException e) {
+            response.put("success", false);
+            response.put("error", e.getMessage());
+            return ResponseEntity.badRequest().body(response);
+        } catch (Exception e) {
+            response.put("success", false);
+            response.put("error", e.getMessage());
+            return ResponseEntity.internalServerError().body(response);
+        }
+    }
+
+    /**
+     * Admin Endpoint to Purge matching resources from MongoDB and unreferenced S3 keys
+     */
+    @DeleteMapping("/purge")
+    public ResponseEntity<Map<String, Object>> purgeResources(
+            @RequestParam(value = "scope", defaultValue = "DISTRICT") String scope,
+            @RequestParam("stateSlug") String stateSlug,
+            @RequestParam(value = "districtSlug", required = false) String districtSlug,
+            @RequestParam(value = "tier", defaultValue = "ALL") String tier,
+            @RequestParam(value = "category", required = false) String category,
+            @RequestParam(value = "deleteFromS3", defaultValue = "true") boolean deleteFromS3) {
+        Map<String, Object> response = new HashMap<>();
+        try {
+            Map<String, Object> data = adminResourceService.purgeResources(
+                    scope, stateSlug, districtSlug, tier, category, deleteFromS3);
+            response.put("success", true);
+            response.put("message", "Resources purged successfully.");
+            response.put("data", data);
+            return ResponseEntity.ok(response);
+        } catch (IllegalArgumentException e) {
+            response.put("success", false);
+            response.put("error", e.getMessage());
+            return ResponseEntity.badRequest().body(response);
+        } catch (Exception e) {
+            response.put("success", false);
+            response.put("error", e.getMessage());
+            return ResponseEntity.internalServerError().body(response);
+        }
+    }
+
+    /**
+     * Admin Endpoint to Permanently Delete a Resource from MongoDB (and S3 if unreferenced)
+     */
+    @DeleteMapping("/{id}")
+    public ResponseEntity<Map<String, Object>> deleteResource(
+            @PathVariable("id") String id,
+            @RequestParam(value = "deleteFromS3", defaultValue = "true") boolean deleteFromS3) {
+        Map<String, Object> response = new HashMap<>();
+        try {
+            Map<String, Object> data = adminResourceService.hardDeleteResource(id, deleteFromS3);
+            response.put("success", true);
+            response.put("message", "Resource permanently deleted.");
+            response.put("data", data);
             return ResponseEntity.ok(response);
         } catch (IllegalArgumentException e) {
             response.put("success", false);

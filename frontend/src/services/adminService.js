@@ -68,23 +68,38 @@ export const refundOrder = (orderId) =>
  * ── ADMIN STATE RESOURCES API METHODS ──────────────────────────────────────
  */
 
+const unwrapList = (r) =>
+    Array.isArray(r) ? r : (Array.isArray(r?.data?.data) ? r.data.data : (Array.isArray(r?.data) ? r.data : []));
+
 /**
  * Get all available states from canonical master data enriched with product counts.
  */
 export const getAvailableStates = () =>
-    api.get('/states/available').then(r => Array.isArray(r) ? r : (Array.isArray(r?.data) ? r.data : []));
+    api.get('/states/available').then(unwrapList);
 
 /**
- * Get canonical districts for a given state enriched with product counts.
+ * Get canonical districts for a given state enriched with published product counts.
  */
 export const getDistricts = (stateSlug) =>
-    api.get(`/states/${stateSlug}/districts`).then(r => Array.isArray(r) ? r : (Array.isArray(r?.data) ? r.data : []));
+    api.get(`/states/${stateSlug}/districts`).then(unwrapList);
+
+/**
+ * Get canonical districts for a given state enriched with all active (published + unpublished) counts for admin.
+ */
+export const getAdminDistricts = (stateSlug) =>
+    api.get(`/admin/resources/state/${stateSlug}/districts`).then(unwrapList);
+
+/**
+ * Get all active (non-archived) state-level resources for admin management.
+ */
+export const getStateResources = (stateSlug) =>
+    api.get(`/admin/resources/state/${stateSlug}`).then(unwrapList);
 
 /**
  * Get all active (non-archived) products for a state & district for admin management.
  */
-export const getDistrictResources = (stateSlug, districtSlug) =>
-    api.get(`/admin/resources/state/${stateSlug}/district/${districtSlug}`).then(r => Array.isArray(r) ? r : (Array.isArray(r?.data) ? r.data : []));
+export const getDistrictResources = (stateSlug, districtSlug, tier) =>
+    api.get(`/admin/resources/state/${stateSlug}/district/${districtSlug}${tier ? `?tier=${encodeURIComponent(tier)}` : ''}`).then(unwrapList);
 
 /**
  * Upload a state resource (admin multipart upload supporting PDF, Image, Audio, Video).
@@ -109,4 +124,25 @@ export const updateAdminResourceStatus = (id, publish) =>
  * Soft-delete / archive a resource.
  */
 export const archiveAdminResource = (id) =>
-    api.delete(`/admin/resources/${id}`);
+    api.patch(`/admin/resources/${id}/archive`);
+
+/**
+ * Permanently delete a resource from MongoDB and unreferenced S3 key.
+ */
+export const deleteAdminResource = (id, deleteFromS3 = true) =>
+    api.delete(`/admin/resources/${id}?deleteFromS3=${Boolean(deleteFromS3)}`);
+
+/**
+ * Purge resources for a scope/state/district/tier from MongoDB and unreferenced S3 keys.
+ */
+export const purgeAdminResources = ({ scope = 'DISTRICT', stateSlug, districtSlug, tier = 'ALL', category, deleteFromS3 = true }) => {
+    const params = new URLSearchParams({
+        scope,
+        stateSlug,
+        tier: tier || 'ALL',
+        deleteFromS3: String(Boolean(deleteFromS3)),
+    });
+    if (districtSlug) params.append('districtSlug', districtSlug);
+    if (category && category !== 'ALL') params.append('category', category);
+    return api.delete(`/admin/resources/purge?${params.toString()}`);
+};

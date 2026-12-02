@@ -294,7 +294,9 @@ public class ProductController {
     @GetMapping("/state/{stateSlug}/district/{districtSlug}")
     public ResponseEntity<ApiResponseDTO> getProductsByStateAndDistrict(
             @PathVariable String stateSlug,
-            @PathVariable String districtSlug) {
+            @PathVariable String districtSlug,
+            @RequestParam(required = false) String tier,
+            @RequestParam(required = false) Boolean isFree) {
 
         String cleanStateSlug = Product.generateSlug(stateSlug);
         String cleanDistrictSlug = Product.generateSlug(districtSlug);
@@ -306,11 +308,21 @@ public class ProductController {
                 .build());
         }
 
+        Boolean wantFree = isFree;
+        if (wantFree == null && tier != null && !tier.isBlank() && !"ALL".equalsIgnoreCase(tier)) {
+            if ("FREE".equalsIgnoreCase(tier)) wantFree = Boolean.TRUE;
+            else if ("PAID".equalsIgnoreCase(tier)) wantFree = Boolean.FALSE;
+        }
+        final Boolean targetFree = wantFree;
+
         List<Product> products = productRepo
             .findByStateSlugAndDistrictSlugAndIsPublishedTrueAndArchivedFalse(
                     cleanStateSlug, cleanDistrictSlug)
             .stream()
-            .filter(p -> p != null && !Boolean.TRUE.equals(p.getIsDeleted()))
+            .filter(p -> p != null
+                    && !Boolean.TRUE.equals(p.getIsDeleted())
+                    && p.hasConsistentKeyAndTier()
+                    && (targetFree == null || p.matchesStrictTier(targetFree)))
             .collect(java.util.stream.Collectors.toList());
 
         return ResponseEntity.ok(ApiResponseDTO.builder()

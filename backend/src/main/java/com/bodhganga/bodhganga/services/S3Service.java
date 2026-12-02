@@ -300,6 +300,13 @@ public class S3Service {
         return objectExists(s3Key);
     }
     /**
+     * Alias for deleteObject used by resource purge/hard-delete flows.
+     */
+    public void deleteFile(String s3Key) {
+        deleteObject(s3Key);
+    }
+
+    /**
      * Delete an object from S3 bucket (used for compensation on Mongo save
      * failure).
      */

@@ -185,12 +185,13 @@ public class DriveToS3PipelineTask {
         duplicatesFound.set(0);
 
         Set<String> scannedDriveFileIds = Collections.synchronizedSet(new HashSet<>());
+        java.util.concurrent.atomic.AtomicBoolean scanHadErrors = new java.util.concurrent.atomic.AtomicBoolean(false);
 
         try {
-            traverseAndSync(sourceFolderId, "BodhGanga", new ArrayList<>(), scannedDriveFileIds);
+            traverseAndSync(sourceFolderId, "BodhGanga", new ArrayList<>(), scannedDriveFileIds, scanHadErrors);
 
             // Delete Synchronization Pass
-            performDeleteSync(scannedDriveFileIds);
+            performDeleteSync(scannedDriveFileIds, scanHadErrors.get());
 
             lastRun = new Date();
             syncDurationMs.set(System.currentTimeMillis() - startTime);
@@ -206,7 +207,30 @@ public class DriveToS3PipelineTask {
         }
     }
 
-    private void performDeleteSync(Set<String> scannedDriveFileIds) {
+    private static boolean isProtectedFromUnpublish(Product p) {
+        return p != null && (p.isAdminManaged() || p.isPublished());
+    }
+
+    private boolean isDestinationManagedByAdmin(String stateSlug, String districtSlug) {
+        if (stateSlug == null || stateSlug.isBlank()) return false;
+        List<Product> stateProducts = productRepo.findByStateSlugIgnoreCase(stateSlug);
+        if (stateProducts == null || stateProducts.isEmpty()) return false;
+        String targetDist = (districtSlug == null || districtSlug.isBlank()) ? "general" : districtSlug;
+        return stateProducts.stream().anyMatch(p ->
+                p != null
+                        && !Boolean.TRUE.equals(p.getIsDeleted())
+                        && !p.isArchived()
+                        && "Admin Direct Upload".equalsIgnoreCase(p.getSource())
+                        && targetDist.equalsIgnoreCase(
+                                p.getDistrictSlug() != null && !p.getDistrictSlug().isBlank() ? p.getDistrictSlug() : "general"));
+    }
+
+    private void performDeleteSync(Set<String> scannedDriveFileIds, boolean scanHadErrors) {
+        if (scanHadErrors || scannedDriveFileIds == null || scannedDriveFileIds.isEmpty()) {
+            log.warn("[DELETE SYNC] Skipping deletion pass because Drive scan was empty or encountered errors (scanHadErrors={}).",
+                    scanHadErrors);
+            return;
+        }
         log.info("[DELETE SYNC] Checking for deleted Google Drive files...");
         List<Product> activeDriveProducts = productRepo.findByImportedFromDrive(true);
         int deletedCount = 0;
@@ -214,12 +238,16 @@ public class DriveToS3PipelineTask {
         for (Product p : activeDriveProducts) {
             if (Boolean.TRUE.equals(p.getIsDeleted()))
                 continue;
+            if (isProtectedFromUnpublish(p)) {
+                continue;
+            }
             String driveId = p.getGoogleDriveFileId();
             if (driveId != null && !driveId.isBlank() && !scannedDriveFileIds.contains(driveId)) {
                 log.info("[DELETE SYNC] Drive file removed, soft-deleting Mongo record: {} (Drive ID: {})",
                         p.getFileName(), driveId);
                 p.setIsDeleted(true);
                 p.setPublished(false);
+                p.setPublishedField(false);
                 p.setIngestionStatus(IngestionStatus.DELETED);
                 p.setUpdatedAt(new Date());
                 productRepo.save(p);
@@ -233,19 +261,21 @@ public class DriveToS3PipelineTask {
      * Recursive folder traversal with unlimited depth & pagination.
      */
     private void traverseAndSync(String folderId, String folderName, List<String> folderPath,
-            Set<String> scannedDriveFileIds) {
+            Set<String> scannedDriveFileIds, java.util.concurrent.atomic.AtomicBoolean scanHadErrors) {
         log.info("[GENERIC PIPELINE] FOLDER: {} ({}) Path: {}", folderName, folderId, folderPath);
         try {
             List<File> items = googleDriveSyncService.listFilesInFolder(folderId);
-            if (items == null)
+            if (items == null) {
+                scanHadErrors.set(true);
                 return;
+            }
 
             for (File item : items) {
                 String mimeType = item.getMimeType();
                 if ("application/vnd.google-apps.folder".equals(mimeType)) {
                     List<String> nextPath = new ArrayList<>(folderPath);
                     nextPath.add(item.getName());
-                    traverseAndSync(item.getId(), item.getName(), nextPath, scannedDriveFileIds);
+                    traverseAndSync(item.getId(), item.getName(), nextPath, scannedDriveFileIds, scanHadErrors);
                 } else {
                     try {
                         scannedDriveFileIds.add(item.getId());
@@ -256,6 +286,7 @@ public class DriveToS3PipelineTask {
                 }
             }
         } catch (Exception e) {
+            scanHadErrors.set(true);
             log.error("[GENERIC PIPELINE] Error scanning folder {} ({}): {}", folderName, folderId, e.getMessage());
         }
     }
@@ -330,6 +361,13 @@ public class DriveToS3PipelineTask {
         String navbarSlug = metadata.navbarSlug;
         String district = metadata.district;
         String districtSlug = metadata.districtSlug;
+
+        if (isDestinationManagedByAdmin(stateSlug, districtSlug)) {
+            log.info("[PIPELINE][ADMIN_LOCK] Skipping Drive ingestion for '{}' into admin-managed destination {}/{}",
+                    fileName, stateSlug, districtSlug);
+            filesSkipped.incrementAndGet();
+            return;
+        }
         boolean isFree = (metadata.itemType == ProductMetadataUtil.ItemType.STATE_IMAGE) || metadata.isFree;
         double price = isFree ? 0.0 : 99.0;
 
@@ -368,8 +406,22 @@ public class DriveToS3PipelineTask {
         Product existing = productRepo.findByGoogleDriveFileId(file.getId());
         if (existing == null)
             existing = productRepo.findByS3Key(s3Key).orElse(null);
-        if (existing == null && checksum != null)
-            existing = productRepo.findByChecksum(checksum);
+        if (existing == null && checksum != null) {
+            List<Product> checksumMatches = productRepo.findAllByChecksum(checksum);
+            if (checksumMatches != null && !checksumMatches.isEmpty()) {
+                existing = checksumMatches.stream()
+                        .filter(p -> p != null && stateSlug.equalsIgnoreCase(p.getStateSlug()))
+                        .findFirst()
+                        .orElse(checksumMatches.get(0));
+            }
+        }
+
+        // Never overwrite or modify Admin Direct Upload / non-Drive authoritative products
+        if (existing != null && existing.isAdminManaged()) {
+            log.info("[SYNC] Preserving admin-managed product untouched: {}", existing.getTitle());
+            filesSkipped.incrementAndGet();
+            return;
+        }
 
         // Incremental sync: If checksum matches existing record, skip re-uploading
         if (existing != null && checksum != null && checksum.equals(existing.getChecksum())
@@ -387,7 +439,9 @@ public class DriveToS3PipelineTask {
             log.info("[VERSIONING] Modifying file {}, creating version {}", fileName,
                     (existing.getVersion() != null ? existing.getVersion() : 1) + 1);
             existing.setIsLatestVersion(false);
-            existing.setPublished(false);
+            if (!isProtectedFromUnpublish(existing)) {
+                existing.setPublished(false);
+            }
             productRepo.save(existing);
 
             product = new Product();
@@ -444,6 +498,7 @@ public class DriveToS3PipelineTask {
         product.setLastSync(new Date());
         product.setSource("Google Drive");
         product.setPublished(true);
+        product.setPublishedField(true);
         product.setFree(isFree);
         product.setPrice(price);
         product.setCategory(navbarCategory != null ? navbarCategory : (isFree ? "Free Resources" : "Paid Resources"));

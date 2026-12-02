@@ -54,9 +54,12 @@ public class S3MetadataRecoveryService {
                 continue;
             }
 
-            // Idempotency check: Skip if Product with s3Key already exists in MongoDB
-            Optional<Product> existing = productRepo.findByS3Key(s3Key);
-            if (existing.isPresent()) {
+            // Idempotency check: Skip if Product with s3Key/storageKey already exists in MongoDB
+            String canonicalKey = s3Service.getObjectKey(s3Key);
+            if (productRepo.existsByS3Key(s3Key)
+                    || (canonicalKey != null && productRepo.existsByS3Key(canonicalKey))
+                    || productRepo.existsByStorageKey(s3Key)
+                    || (canonicalKey != null && productRepo.existsByStorageKey(canonicalKey))) {
                 skippedCount.incrementAndGet();
                 continue;
             }
@@ -64,6 +67,15 @@ public class S3MetadataRecoveryService {
             // Infer State Notes metadata from S3 Key structure (e.g., state-slug/category-slug/filename.pdf)
             Product product = inferProductFromS3Key(s3Key);
             if (product != null) {
+                List<Product> stateProducts = product.getStateSlug() != null
+                        ? productRepo.findByStateSlugIgnoreCase(product.getStateSlug())
+                        : Collections.emptyList();
+                boolean hasAdminManaged = stateProducts != null && stateProducts.stream()
+                        .anyMatch(p -> p != null && !Boolean.TRUE.equals(p.getIsDeleted()) && !p.isArchived() && p.isAdminManaged());
+                if (hasAdminManaged) {
+                    skippedCount.incrementAndGet();
+                    continue;
+                }
                 productRepo.save(product);
                 recoveredCount.incrementAndGet();
                 log.info("[S3 RECOVERY] Recovered Product: id='{}', state='{}', s3Key='{}'", product.getId(), product.getState(), s3Key);
@@ -107,6 +119,7 @@ public class S3MetadataRecoveryService {
         p.setImportedFromDrive(true);
         p.setIngestionStatus(IngestionStatus.COMPLETED);
         p.setPublished(true);
+        p.setPublishedField(true);
         p.setIsLatestVersion(true);
         p.setVersion(1);
         p.setCreatedAt(new Date());

@@ -62,6 +62,10 @@ public class StateController {
         public boolean isQuizAvailable() {
             return Boolean.TRUE.equals(quizAvailable);
         }
+
+        public long getPdfCount() {
+            return total;
+        }
     }
 
 
@@ -96,8 +100,9 @@ public class StateController {
                 )),
                 Aggregation.group("stateSlug")
                         .first("state").as("name")
-                        .count().as("notesCount"),
-                Aggregation.project("name", "notesCount")
+                        .count().as("notesCount")
+                        .addToSet("districtSlug").as("districtSlugs"),
+                Aggregation.project("name", "notesCount", "districtSlugs")
                         .and("_id").as("id")
                         .andExclude("_id"));
 
@@ -106,16 +111,35 @@ public class StateController {
 
         java.util.Map<String, Long> productCountsBySlug = new java.util.HashMap<>();
         java.util.Map<String, String> stateNamesBySlug = new java.util.HashMap<>();
+        java.util.Map<String, Set<String>> productDistrictsBySlug = new java.util.HashMap<>();
 
         for (org.bson.Document doc : results.getMappedResults()) {
-            String slug = doc.getString("id");
+            String rawSlug = doc.getString("id");
             String name = doc.getString("name");
             Number countNum = (Number) doc.get("notesCount");
             long count = countNum != null ? countNum.longValue() : 0L;
-            if (slug != null && !slug.isBlank()) {
-                productCountsBySlug.put(slug, count);
+            if (rawSlug != null && !rawSlug.isBlank()) {
+                String slug = Product.generateSlug(rawSlug);
+                productCountsBySlug.merge(slug, count, Long::sum);
                 if (name != null && !name.isBlank()) {
-                    stateNamesBySlug.put(slug, name);
+                    stateNamesBySlug.putIfAbsent(slug, name);
+                }
+                Object rawDistrictsObj = doc.get("districtSlugs");
+                if (rawDistrictsObj instanceof java.util.Collection<?> rawDistricts) {
+                    Set<String> distSet = productDistrictsBySlug.computeIfAbsent(slug, k -> new java.util.HashSet<>());
+                    for (Object dObj : rawDistricts) {
+                        if (dObj == null) continue;
+                        String dStr = String.valueOf(dObj);
+                        if (dStr.isBlank()) continue;
+                        String dSlug = canonicalDistrictSlug(dStr);
+                        if (!"general".equalsIgnoreCase(dSlug)
+                                && !"state".equalsIgnoreCase(dSlug)
+                                && !"state-images".equalsIgnoreCase(dSlug)
+                                && !"images".equalsIgnoreCase(dSlug)
+                                && !"stateimages".equalsIgnoreCase(dSlug)) {
+                            distSet.add(dSlug);
+                        }
+                    }
                 }
             }
         }
@@ -132,12 +156,22 @@ public class StateController {
                 slug = Product.generateSlug(s.getId());
             }
             long count = productCountsBySlug.getOrDefault(slug, 0L);
+            Set<String> stateDistrictSlugs = new java.util.HashSet<>();
+            if (s.getDistricts() != null) {
+                for (String d : s.getDistricts()) {
+                    if (d != null && !d.isBlank()) {
+                        stateDistrictSlugs.add(canonicalDistrictSlug(d));
+                    }
+                }
+            }
+            stateDistrictSlugs.addAll(productDistrictsBySlug.getOrDefault(slug, java.util.Collections.emptySet()));
 
             java.util.Map<String, Object> m = new java.util.LinkedHashMap<>();
             m.put("id", slug);
             m.put("stateSlug", slug);
             m.put("name", s.getName());
             m.put("notesCount", count);
+            m.put("districtCount", stateDistrictSlugs.size());
             m.put("isAvailable", count > 0);
             m.put("quizAvailable", quizAvailableStates.contains(slug));
             resultMap.put(slug, m);
@@ -148,11 +182,13 @@ public class StateController {
             String slug = entry.getKey();
             if (!resultMap.containsKey(slug)) {
                 String displayName = stateNamesBySlug.getOrDefault(slug, slug);
+                int districtCount = productDistrictsBySlug.getOrDefault(slug, java.util.Collections.emptySet()).size();
                 java.util.Map<String, Object> m = new java.util.LinkedHashMap<>();
                 m.put("id", slug);
                 m.put("stateSlug", slug);
                 m.put("name", displayName);
                 m.put("notesCount", entry.getValue());
+                m.put("districtCount", districtCount);
                 m.put("isAvailable", entry.getValue() > 0);
                 m.put("quizAvailable", quizAvailableStates.contains(slug));
                 resultMap.put(slug, m);
@@ -300,10 +336,44 @@ public class StateController {
     public ResponseEntity<List<DistrictInfo>> getAvailableDistricts(@PathVariable String stateSlug) {
         String cleanStateSlug = Product.generateSlug(stateSlug);
 
+        // Check canonical state in stateRepo first so we can match state name case-insensitively too
+        State canonicalState = stateRepo.findById(cleanStateSlug).orElse(null);
+        if (canonicalState == null) {
+            for (State s : stateRepo.findAll()) {
+                if ((s.getId() != null && Product.generateSlug(s.getId()).equals(cleanStateSlug))
+                        || Product.generateSlug(s.getName()).equals(cleanStateSlug)) {
+                    canonicalState = s;
+                    break;
+                }
+            }
+        }
+
+        java.util.regex.Pattern stateSlugPattern = java.util.regex.Pattern.compile(
+                "^" + java.util.regex.Pattern.quote(cleanStateSlug) + "$",
+                java.util.regex.Pattern.CASE_INSENSITIVE);
+        Criteria stateCriteria = Criteria.where("stateSlug").regex(stateSlugPattern);
+        if (canonicalState != null && canonicalState.getName() != null && !canonicalState.getName().isBlank()) {
+            java.util.regex.Pattern stateNamePattern = java.util.regex.Pattern.compile(
+                    "^" + java.util.regex.Pattern.quote(canonicalState.getName().trim()) + "$",
+                    java.util.regex.Pattern.CASE_INSENSITIVE);
+            stateCriteria = new Criteria().orOperator(
+                    Criteria.where("stateSlug").regex(stateSlugPattern),
+                    new Criteria().andOperator(
+                            new Criteria().orOperator(
+                                    Criteria.where("stateSlug").exists(false),
+                                    Criteria.where("stateSlug").is(null),
+                                    Criteria.where("stateSlug").is(""),
+                                    Criteria.where("stateSlug").is("general")
+                            ),
+                            Criteria.where("state").regex(stateNamePattern)
+                    )
+            );
+        }
+
         // Fetch published district-level products for this state only
         Query query = new Query();
         query.addCriteria(new Criteria().andOperator(
-                Criteria.where("stateSlug").is(cleanStateSlug),
+                stateCriteria,
                 Criteria.where("districtSlug").nin("general", "state-images", "images", "stateimages", "state", null, ""),
                 Criteria.where("archived").ne(true),
                 Criteria.where("isDeleted").ne(true),
@@ -345,20 +415,6 @@ public class StateController {
                 counts[1]++; // free
             } else {
                 counts[2]++; // paid
-            }
-        }
-
-        // Check canonical state in stateRepo
-        State canonicalState = null;
-        Optional<State> byId = stateRepo.findById(cleanStateSlug);
-        if (byId.isPresent()) {
-            canonicalState = byId.get();
-        } else {
-            for (State s : stateRepo.findAll()) {
-                if (Product.generateSlug(s.getName()).equals(cleanStateSlug)) {
-                    canonicalState = s;
-                    break;
-                }
             }
         }
 

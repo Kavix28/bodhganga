@@ -42,6 +42,8 @@ public interface ProductRepo extends MongoRepository<Product, String> {
 
         boolean existsByS3Key(String s3Key);
 
+        boolean existsByStorageKey(String storageKey);
+
         boolean existsByFileName(String fileName);
 
         // Import and publish status queries
